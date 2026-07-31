@@ -10,7 +10,6 @@ $releaseRoot = Join-Path $projectRoot 'release'
 $packageName = "CodexProxy-$version-windows-x64"
 $staging = Join-Path $releaseRoot $packageName
 $zipPath = Join-Path $releaseRoot "$packageName.zip"
-$sidepanelIndex = Join-Path $projectRoot 'vendor\codex-sidepanel\index.html'
 
 if (-not $CloudflaredExe) {
     $cloudflaredCommand = Get-Command cloudflared -ErrorAction SilentlyContinue
@@ -23,20 +22,16 @@ if (-not $CloudflaredExe) {
 $resolvedRelease = [IO.Path]::GetFullPath($releaseRoot)
 $resolvedProject = [IO.Path]::GetFullPath($projectRoot)
 if (-not $resolvedRelease.StartsWith($resolvedProject, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "拒绝清理项目外目录：$resolvedRelease"
-}
-
-if (-not (Test-Path $sidepanelIndex)) {
-    & (Join-Path $PSScriptRoot 'sync-sidepanel.ps1')
+    throw "Refusing to clean a directory outside the project: $resolvedRelease"
 }
 
 foreach ($required in @(
     $NodeExe,
     $CloudflaredExe,
-    $sidepanelIndex,
+    (Join-Path $projectRoot 'public\index.html'),
     (Join-Path $projectRoot 'node_modules\express\package.json')
 )) {
-    if (-not (Test-Path $required)) { throw "缺少构建输入：$required" }
+    if (-not (Test-Path $required)) { throw "Build input is missing: $required" }
 }
 
 New-Item -ItemType Directory -Path $releaseRoot -Force | Out-Null
@@ -50,7 +45,6 @@ Copy-Item (Join-Path $projectRoot 'package-lock.json') $app
 Copy-Item (Join-Path $projectRoot 'server') $app -Recurse
 Copy-Item (Join-Path $projectRoot 'public') $app -Recurse
 Copy-Item (Join-Path $projectRoot 'node_modules') $app -Recurse
-Copy-Item (Join-Path $projectRoot 'vendor') $app -Recurse
 
 New-Item -ItemType Directory -Path (Join-Path $app 'runtime') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $app 'tools') -Force | Out-Null
@@ -66,7 +60,8 @@ $hashFiles = @(
     'app\runtime\node.exe',
     'app\tools\cloudflared.exe',
     'app\server\index.js',
-    'app\public\polyfill.js'
+    'app\public\app.js',
+    'app\public\api.js'
 )
 $hashFiles | ForEach-Object {
     $hash = Get-FileHash (Join-Path $staging $_) -Algorithm SHA256

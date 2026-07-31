@@ -1,0 +1,86 @@
+:root {
+  color: #ececec;
+  background: #111;
+  font: 14px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; min-height: 100vh; background: #111; }
+button, input, textarea, select { font: inherit; }
+button, select { color: inherit; }
+button { cursor: pointer; }
+
+.shell { display: grid; grid-template-columns: 280px minmax(0, 1fr); height: 100vh; height: 100dvh; }
+.sidebar { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid #292929; background: #171717; }
+.brand, .toolbar { display: flex; align-items: center; gap: 10px; min-height: 64px; padding: 12px 14px; border-bottom: 1px solid #292929; }
+.brand { justify-content: space-between; }
+.brand > div { display: grid; gap: 2px; }
+.brand strong { font-size: 18px; letter-spacing: -.03em; }
+.status { display: flex; align-items: center; gap: 6px; color: #929292; font-size: 12px; }
+.status i { width: 7px; height: 7px; border-radius: 50%; background: #d69e2e; }
+.status.ready i { background: #53b175; }
+.status.error i { background: #e56b6f; }
+
+.icon-button { display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 9px; background: transparent; font-size: 20px; }
+.icon-button:hover { background: #292929; }
+.search { display: flex; align-items: center; gap: 8px; margin: 12px; padding: 0 11px; border: 1px solid #333; border-radius: 10px; background: #202020; color: #777; }
+.search input { width: 100%; padding: 10px 0; border: 0; outline: 0; background: transparent; color: #eee; }
+.thread-list { overflow: auto; padding: 0 8px 12px; }
+.thread-row { display: grid; width: 100%; gap: 3px; padding: 10px 12px; border: 0; border-radius: 9px; background: transparent; text-align: left; }
+.thread-row:hover, .thread-row.active { background: #292929; }
+.thread-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-row small { color: #777; }
+
+.chat { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; background: #111; }
+.toolbar { padding-inline: 18px; }
+.thread-heading { display: grid; flex: 1; min-width: 0; }
+.thread-heading strong, .thread-heading span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-heading span { color: #777; font-size: 12px; }
+select { max-width: 180px; padding: 8px 28px 8px 10px; border: 1px solid #333; border-radius: 9px; outline: 0; background: #1d1d1d; }
+
+.messages { overflow: auto; padding: 28px max(20px, calc((100% - 820px) / 2)); }
+.empty-state { display: grid; place-items: center; align-content: center; min-height: 100%; text-align: center; color: #aaa; }
+.empty-state .mark { display: grid; place-items: center; width: 52px; height: 52px; border: 1px solid #444; border-radius: 16px; color: #ddd; font-size: 27px; }
+.empty-state h1 { margin: 16px 0 4px; color: #e5e5e5; font-size: 20px; }
+.empty-state p { margin: 0; }
+.message { max-width: 760px; margin: 0 auto 22px; }
+.message small { display: block; margin-bottom: 5px; color: #777; font-weight: 600; }
+.message > div { white-space: pre-wrap; overflow-wrap: anywhere; }
+.message.user { width: fit-content; max-width: min(680px, 86%); margin-right: 0; padding: 11px 14px; border-radius: 16px 16px 4px 16px; background: #292929; }
+.message.user small { display: none; }
+.message.activity { padding-left: 12px; border-left: 2px solid #333; color: #aaa; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+
+.composer { display: flex; align-items: end; gap: 10px; width: min(820px, calc(100% - 32px)); margin: 0 auto max(16px, env(safe-area-inset-bottom)); padding: 10px; border: 1px solid #383838; border-radius: 16px; background: #202020; box-shadow: 0 10px 35px #0008; }
+.composer textarea { flex: 1; max-height: 180px; resize: none; padding: 8px; border: 0; outline: 0; background: transparent; color: #eee; }
+.composer button, dialog .primary { padding: 9px 16px; border: 0; border-radius: 10px; background: #eee; color: #111; font-weight: 650; }
+.composer button:disabled { opacity: .45; cursor: default; }
+
+.overlay { position: fixed; inset: 0; z-index: 4; background: #0008; }
+dialog { width: min(520px, calc(100% - 28px)); padding: 0; border: 1px solid #3a3a3a; border-radius: 16px; background: #1c1c1c; color: #eee; box-shadow: 0 24px 80px #000c; }
+dialog::backdrop { background: #0009; }
+dialog header, dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 18px; }
+dialog header { border-bottom: 1px solid #333; }
+dialog h2 { margin: 0; font-size: 18px; }
+dialog small { color: #d3a84d; }
+#approvalBody { padding: 18px; }
+#approvalBody pre { max-height: 260px; overflow: auto; margin: 0; padding: 12px; border-radius: 10px; background: #111; white-space: pre-wrap; }
+.question { display: grid; gap: 8px; margin-bottom: 14px; }
+.question input, .question select { width: 100%; max-width: none; }
+dialog footer { justify-content: flex-end; border-top: 1px solid #333; }
+dialog footer button { padding: 9px 13px; border: 1px solid #3a3a3a; border-radius: 9px; background: #252525; }
+.toast { position: fixed; right: 18px; bottom: 18px; z-index: 20; max-width: min(420px, calc(100% - 36px)); padding: 11px 14px; border: 1px solid #513b3d; border-radius: 10px; background: #281d1f; color: #f1b8bd; }
+.mobile-only { display: none; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+
+@media (max-width: 720px) {
+  .shell { display: block; }
+  .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 5; width: min(88vw, 330px); transform: translateX(-102%); transition: transform .18s ease; box-shadow: 20px 0 60px #000b; }
+  .sidebar.open { transform: translateX(0); }
+  .chat { height: 100vh; height: 100dvh; }
+  .mobile-only { display: grid; }
+  .toolbar { min-height: 58px; padding: 9px 10px; }
+  .toolbar select { width: 108px; }
+  #permissionSelect { display: none; }
+  .messages { padding: 20px 16px; }
+  .composer { width: calc(100% - 20px); margin-bottom: max(10px, env(safe-area-inset-bottom)); }
+}

@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { WebSocket } from 'ws';
 
 const EXTENSION_ID = 'hehggadaopoacecdllhhajmbjkdcmajg';
-const EXTENSION_VERSION = process.env.CODEX_EXTENSION_VERSION || '1.2.27236.6274';
+const CLIENT_VERSION = '0.2.0';
+const DIRECT_APP_SERVER_URL = process.env.CODEX_APP_SERVER_URL || '';
 const HOST_MANIFEST = join(
   process.env.LOCALAPPDATA || '',
   'OpenAI',
@@ -14,13 +15,11 @@ const HOST_MANIFEST = join(
 const CONSTRAINTS = {
   extensionBuildChannel: 'prod',
   extensionId: EXTENSION_ID,
-  extensionVersion: EXTENSION_VERSION,
+  extensionVersion: CLIENT_VERSION,
   nativeHostName: 'com.openai.codexextension',
   requiredAppServerProtocolVersion: 2,
   requiredNativeHostProtocolVersion: 2,
 };
-const EMPTY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADElEQVR42mNk+M/wHwAF/gL+Xw4AAAAASUVORK5CYII=';
-const PLUGIN_IMAGE_PATH = /\/plugins\/.*\/assets\/.*\.(?:jpe?g|png|webp)$/i;
 const RESUME_CACHE_LIMIT = 5;
 const RESUME_EVENT_BYTES_LIMIT = 8 * 1024 * 1024;
 const DELTA_BATCH_MS = 16;
@@ -99,6 +98,12 @@ export class CodexBridge {
       this.connected = false;
       this.runtime = null;
       this.appServerUrl = null;
+    }
+    if (DIRECT_APP_SERVER_URL) {
+      this.runtime = { localAppServerUrl: DIRECT_APP_SERVER_URL, appServerProtocolVersion: 2 };
+      this.appServerUrl = DIRECT_APP_SERVER_URL;
+      this.connected = true;
+      return this.runtime;
     }
     const runtime = await this.ensureRuntime(clientId, restart);
     this.runtime = runtime;
@@ -201,13 +206,6 @@ export class CodexBridge {
       return;
     }
 
-    if (message.method === 'app/list') {
-      client.send(JSON.stringify({
-        id: message.id,
-        result: { data: [], nextCursor: null },
-      }));
-      return;
-    }
     if (message.method === 'thread/resume') {
       const threadId = message.params?.threadId;
       const cached = this.resumeCache.get(threadId);
@@ -224,16 +222,6 @@ export class CodexBridge {
         return;
       }
       this.resumeWaiters.set(threadId, [{ client, id: message.id }]);
-    }
-    if (
-      message.method === 'fs/readFile'
-      && PLUGIN_IMAGE_PATH.test(message.params?.path?.replaceAll('\\', '/') || '')
-    ) {
-      client.send(JSON.stringify({
-        id: message.id,
-        result: { dataBase64: EMPTY_PNG_BASE64 },
-      }));
-      return;
     }
     const readCacheKey = READ_CACHE_METHODS.has(message.method)
       ? `${message.method}\n${JSON.stringify(message.params ?? null)}`
@@ -283,7 +271,6 @@ export class CodexBridge {
     } catch {
       return;
     }
-    if (message.method === 'app/list/updated') return;
     if (
       message.id == null
       && message.method?.endsWith('Delta')
@@ -296,7 +283,11 @@ export class CodexBridge {
     const responseRequest = message.id == null ? null : this.appRequests.get(message.id);
     if (
       !message.error
-      && (responseRequest?.method === 'thread/resume' || responseRequest?.method === 'thread/turns/list')
+      && (
+        responseRequest?.method === 'thread/resume'
+        || responseRequest?.method === 'thread/read'
+        || responseRequest?.method === 'thread/turns/list'
+      )
     ) {
       trimHistoryPayload(message.result);
     }
@@ -459,7 +450,7 @@ export class CodexBridge {
       return this.requestNative('codexRuntime/restart', {
         constraints: CONSTRAINTS,
         clientId,
-        reason: 'sidepanel_retry',
+        reason: 'client_retry',
       }, 30000);
     }
     this.startNativeHost();
@@ -471,7 +462,7 @@ export class CodexBridge {
       return this.requestNative(restart ? 'codexRuntime/restart' : 'codexRuntime/ensure', {
         constraints: CONSTRAINTS,
         clientId,
-        ...(restart ? { reason: 'sidepanel_retry' } : {}),
+        ...(restart ? { reason: 'client_retry' } : {}),
       }, 30000);
     })();
 

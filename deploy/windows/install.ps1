@@ -73,7 +73,7 @@ if (-not (Test-Path $nativeManifest)) {
 foreach ($required in @(
     (Join-Path $appSource 'runtime\node.exe'),
     (Join-Path $appSource 'server\index.js'),
-    (Join-Path $appSource 'vendor\codex-sidepanel\index.html')
+    (Join-Path $appSource 'public\index.html')
 )) {
     if (-not (Test-Path $required)) { throw "Package file is missing: $required" }
 }
@@ -95,7 +95,6 @@ if (-not $appToken) {
 @{
     port = $Port
     token = $appToken
-    extensionVersion = '1.2.27236.6274'
 } | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
 
 if (-not $SkipFirewall) {

@@ -1,6 +1,6 @@
 node_modules/
 release/
-vendor/
+.cache/
 *.log
 install.json
 tunnel-token.txt

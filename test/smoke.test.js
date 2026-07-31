@@ -27,35 +27,64 @@ async function waitForServer(url) {
 function openSocket(url) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
+    ws.received = [];
+    ws.on('message', (raw) => ws.received.push(JSON.parse(raw)));
     ws.once('open', () => resolve(ws));
     ws.once('error', reject);
   });
 }
 
-function rpc(ws, id, method, data) {
+function nextMessage(ws, predicate) {
+  const queued = ws.received.findIndex(predicate);
+  if (queued >= 0) return Promise.resolve(ws.received.splice(queued, 1)[0]);
   return new Promise((resolve, reject) => {
     const onMessage = (raw) => {
       const message = JSON.parse(raw);
-      if (message.id !== id) return;
+      if (!predicate(message)) return;
       ws.off('message', onMessage);
-      if (message.error) reject(new Error(message.error));
-      else resolve(message.data);
+      resolve(message);
     };
     ws.on('message', onMessage);
-    ws.send(JSON.stringify({ id, method, data }));
+    setTimeout(() => {
+      ws.off('message', onMessage);
+      reject(new Error('message timed out'));
+    }, 5000).unref();
   });
 }
 
-function nextEvent(ws, event) {
-  return new Promise((resolve) => {
-    const onMessage = (raw) => {
-      const message = JSON.parse(raw);
-      if (message.event !== event) return;
-      ws.off('message', onMessage);
-      resolve(message.args);
-    };
-    ws.on('message', onMessage);
+function rpc(ws, id, method, params = {}) {
+  const response = nextMessage(ws, (message) => message.id === id);
+  ws.send(JSON.stringify({ id, method, params }));
+  return response.then((message) => {
+    if (message.error) throw new Error(message.error.message || String(message.error));
+    return message.result;
   });
+}
+
+async function fakeAppServer() {
+  const upstream = new WebSocketServer({ port: 0 });
+  await new Promise((resolve) => upstream.once('listening', resolve));
+  upstream.on('connection', (socket) => {
+    socket.on('message', (raw) => {
+      const message = JSON.parse(raw);
+      if (message.id == null) return;
+      const result = message.method === 'thread/list'
+        ? {
+            data: [{
+              id: 'thread-1',
+              name: 'Test thread',
+              preview: 'Test thread',
+              cwd: 'D:\\test',
+              turns: [],
+            }],
+            nextCursor: null,
+            backwardsCursor: null,
+          }
+        : { ok: true, method: message.method };
+      socket.send(JSON.stringify({ id: message.id, result }));
+    });
+  });
+  return upstream;
 }
 
 async function waitFor(predicate) {
@@ -80,12 +109,18 @@ class FakeClient extends EventEmitter {
   }
 }
 
-test('proxy HTTP, auth, RPC, storage, and bridge smoke', async () => {
+test('independent web UI serves and forwards App Server RPC', async () => {
   const port = await freePort();
   const token = 'smoke-token';
+  const upstream = await fakeAppServer();
   const child = spawn(process.execPath, ['server/index.js'], {
     cwd: new URL('..', import.meta.url),
-    env: { ...process.env, PORT: String(port), TOKEN: token },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      TOKEN: token,
+      CODEX_APP_SERVER_URL: `ws://127.0.0.1:${upstream.address().port}`,
+    },
     stdio: 'ignore',
   });
 
@@ -93,79 +128,72 @@ test('proxy HTTP, auth, RPC, storage, and bridge smoke', async () => {
     const origin = `http://127.0.0.1:${port}`;
     await waitForServer(origin);
     const html = await (await fetch(origin)).text();
-    assert.match(html, /__CODEX_PROXY_TOKEN__="smoke-token"/);
-    assert.match(html, /<script src="\/polyfill\.js\?v=\d+"><\/script>/);
-    const polyfill = await fetch(`${origin}/polyfill.js`);
-    assert.match(polyfill.headers.get('cache-control'), /immutable/);
-    const polyfillSource = await polyfill.text();
-    assert.match(polyfillSource, /sessionStorage\.getItem\(CLIENT_ID_KEY\)/);
-    assert.match(polyfillSource, /window\.location\.replace\('\/connection-replaced'\)/);
-    assert.match(polyfillSource, /url\.hostname === 'ab\.chatgpt\.com'/);
-    assert.match(polyfillSource, /3446105535/);
-    assert.match(polyfillSource, /url\.pathname === '\/ces\/v1\/rgstr'/);
-    assert.match(polyfillSource, /warning\.includes\('required id_type "userID"'\)/);
+    assert.match(html, /__CODEX_PROXY_CONFIG__=\{"token":"smoke-token"\}/);
+    assert.match(html, /type="module" src="\/app\.js"/);
+    assert.doesNotMatch(html, /polyfill|chrome-extension/);
+    const apiSource = await (await fetch(`${origin}/api.js`)).text();
+    assert.match(apiSource, /class CodexApi/);
+    assert.match(apiSource, /request\('initialize'/);
+    assert.deepEqual(await (await fetch(`${origin}/health`)).json(), {
+      ok: true,
+      nativeHostConnected: false,
+    });
     assert.equal((await fetch(`${origin}/favicon.ico`)).status, 204);
     const replaced = await fetch(`${origin}/connection-replaced`);
     assert.equal(replaced.status, 200);
     assert.match(await replaced.text(), /连接已被替换/);
 
-    const unauthorized = await openSocket(`ws://127.0.0.1:${port}/?token=wrong`);
+    const unauthorized = await openSocket(`ws://127.0.0.1:${port}/api?token=wrong`);
     const unauthorizedClose = new Promise((resolve) => unauthorized.once('close', (code) => resolve(code)));
     assert.equal(await unauthorizedClose, 4001);
 
-    const ws = await openSocket(`ws://127.0.0.1:${port}/?token=${token}&client=smoke`);
-    assert.equal((await rpc(ws, 1, 'runtime.getManifest')).name, 'ChatGPT');
-    const [activeTab] = (await rpc(ws, 2, 'tabs.query', { info: { active: true, currentWindow: true } })).tabs;
-    assert.equal(activeTab.url, `${origin}/`);
-    assert.equal((await rpc(ws, 3, 'tabs.get', { tabId: 1 })).tab.id, 1);
-    assert.equal(
-      (await rpc(ws, 4, 'storage.session.get', {
-        keys: ['codex.chromeExtensionSidepanel.routeSessionId'],
-      })).data['codex.chromeExtensionSidepanel.routeSessionId'],
-      'codex-proxy',
-    );
-    const storageChanged = nextEvent(ws, 'storage.onChanged');
-    await rpc(ws, 5, 'storage.local.set', { items: { probe: 'saved' } });
-    assert.deepEqual(await storageChanged, [{ probe: { newValue: 'saved' } }, 'local']);
-    assert.deepEqual(await rpc(ws, 6, 'storage.local.get', { keys: ['probe'] }), { data: { probe: 'saved' } });
+    const ws = await openSocket(`ws://127.0.0.1:${port}/api?token=${token}&client=smoke`);
+    assert.equal((await nextMessage(ws, (message) => message.method === 'proxy/ready')).method, 'proxy/ready');
+    assert.equal((await rpc(ws, 1, 'initialize')).method, 'initialize');
+    ws.send(JSON.stringify({ method: 'initialized', params: {} }));
+    const threads = await rpc(ws, 2, 'thread/list', { limit: 10 });
+    assert.equal(threads.data[0].name, 'Test thread');
     ws.close();
-
-    const bridge = await openSocket(`ws://127.0.0.1:${port}/codex-bridge?token=${token}&client=smoke`);
-    bridge.close();
   } finally {
     child.kill();
+    await new Promise((resolve) => upstream.close(resolve));
   }
 });
 
 test('newest client supersedes the previous client and rejects its bridge', async () => {
   const port = await freePort();
   const token = 'single-client-token';
+  const upstream = await fakeAppServer();
   const child = spawn(process.execPath, ['server/index.js'], {
     cwd: new URL('..', import.meta.url),
-    env: { ...process.env, PORT: String(port), TOKEN: token },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      TOKEN: token,
+      CODEX_APP_SERVER_URL: `ws://127.0.0.1:${upstream.address().port}`,
+    },
     stdio: 'ignore',
   });
 
   try {
     await waitForServer(`http://127.0.0.1:${port}`);
-    const first = await openSocket(`ws://127.0.0.1:${port}/?token=${token}&client=first`);
+    const first = await openSocket(`ws://127.0.0.1:${port}/api?token=${token}&client=first`);
+    await nextMessage(first, (message) => message.method === 'proxy/ready');
     const firstClose = new Promise((resolve) => first.once('close', (code) => resolve(code)));
 
-    const second = await openSocket(`ws://127.0.0.1:${port}/?token=${token}&client=second`);
+    const second = await openSocket(`ws://127.0.0.1:${port}/api?token=${token}&client=second`);
     assert.equal(await firstClose, 4002);
-    assert.equal((await rpc(second, 1, 'runtime.getManifest')).name, 'ChatGPT');
+    await nextMessage(second, (message) => message.method === 'proxy/ready');
+    assert.equal((await rpc(second, 1, 'initialize')).method, 'initialize');
 
-    const staleBridge = await openSocket(`ws://127.0.0.1:${port}/codex-bridge?token=${token}&client=first`);
-    const staleBridgeClose = new Promise((resolve) => staleBridge.once('close', (code) => resolve(code)));
-    assert.equal(await staleBridgeClose, 4002);
-
-    const staleMain = await openSocket(`ws://127.0.0.1:${port}/?token=${token}&client=first`);
+    const staleMain = await openSocket(`ws://127.0.0.1:${port}/api?token=${token}&client=first`);
     const staleMainClose = new Promise((resolve) => staleMain.once('close', (code) => resolve(code)));
     assert.equal(await staleMainClose, 4002);
-    assert.equal((await rpc(second, 2, 'runtime.getManifest')).name, 'ChatGPT');
+    assert.equal((await rpc(second, 2, 'thread/list')).data[0].id, 'thread-1');
     second.close();
   } finally {
     child.kill();
+    await new Promise((resolve) => upstream.close(resolve));
   }
 });
 
@@ -397,25 +425,6 @@ test('bridge hands pending server requests to the replacement client', async () 
     bridge.destroy();
     await new Promise((resolve) => upstream.close(resolve));
   }
-});
-
-test('bridge skips non-core app payloads and plugin images', () => {
-  const bridge = new CodexBridge();
-  const client = new FakeClient();
-
-  bridge.forwardClientMessage(client, JSON.stringify({ id: 1, method: 'app/list' }));
-  bridge.forwardClientMessage(client, JSON.stringify({
-    id: 2,
-    method: 'fs/readFile',
-    params: { path: 'C:\\cache\\plugins\\demo\\assets\\logo.png' },
-  }));
-
-  assert.deepEqual(client.messages[0], {
-    id: 1,
-    result: { data: [], nextCursor: null },
-  });
-  assert.equal(client.messages[1].id, 2);
-  assert.ok(client.messages[1].result.dataBase64.length < 200);
 });
 
 test('bridge batches consecutive delta notifications before completion', () => {

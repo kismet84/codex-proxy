@@ -1,19 +1,33 @@
 # Codex Proxy
 
-把 Windows 上的 Codex 浏览器侧边栏通过 HTTP/WebSocket 暴露给手机或其他设备。
-同一时刻只允许最后连接的浏览器页面使用 Codex 会话。
+Codex Desktop 的独立 Web 客户端。手机或其他电脑可查看、搜索和继续 Codex
+会话，不依赖 ChatGPT/Codex 浏览器扩展。
 
 ## 前提
 
 - Windows 10/11 x64
 - 已安装并至少启动一次 Codex Desktop
-- Node.js 22（仅源码运行需要）
+- 无需安装 Edge/Chrome 扩展
 
-## 本地开发
+## 克隆后一键部署
+
+```powershell
+git clone https://github.com/kismet84/codex-proxy.git
+cd codex-proxy
+.\DEPLOY.cmd
+```
+
+`DEPLOY.cmd` 自动准备 Node.js LTS 和 Cloudflared、校验下载、执行 `npm ci`、
+构建部署包并调用 Windows 安装器。服务默认监听 `5690`，随当前用户登录启动。
+
+固定公网域名使用 Cloudflare 远程管理 Tunnel。把 Tunnel Token 单独写入仓库根目录
+的 `tunnel-token.txt` 后运行 `DEPLOY.cmd`。该文件已被 Git 忽略，不会进入部署包
+的校验清单。
+
+## 本地开发与验证
 
 ```powershell
 npm ci
-.\scripts\sync-sidepanel.ps1
 npm test
 $env:PORT=5689
 $env:TOKEN='replace-me'
@@ -22,24 +36,30 @@ npm start
 
 访问 `http://127.0.0.1:5689/`。
 
-## Windows 一键部署包
+只构建、不安装：
 
 ```powershell
-.\scripts\build-windows-release.ps1
+.\DEPLOY.cmd -BuildOnly
 .\scripts\test-windows-release.ps1
 ```
 
-同步脚本从本机已安装的 ChatGPT/Codex 浏览器扩展提取 sidepanel 资源；这些第三方
-编译资源不会提交到仓库。生成的 ZIP 自带 Node.js、sidepanel 静态资源、安装器和 Cloudflared。
-目标设备解压后双击 `INSTALL.cmd`，默认监听 `5690` 并注册当前用户登录启动。
+生成 `release/CodexProxy-0.1.0-windows-x64.zip`。也可解压后双击
+`INSTALL.cmd` 安装。
 
-固定公网域名需要 Cloudflare 远程管理 Tunnel。把 Tunnel Token 单独写入解压目录的
-`tunnel-token.txt` 后执行安装；仓库和部署包不保存 Tunnel 凭据。
+## 当前能力
+
+- App Server 连接状态
+- 会话列表、搜索、读取
+- 新建或继续会话、模型与权限模式选择
+- 发送消息与流式增量显示
+- 命令、文件修改、额外权限和用户输入提示
+- 单客户端接管；旧页面跳转到错误页
 
 ## 安全边界
 
-- 页面注入的代理 Token 只用于防止误连，不是强身份认证。
-- 默认仅为 Windows“专用网络”开放局域网端口。
+- App Server 私有 WebSocket 地址只保存在服务端。
+- 浏览器 WebSocket 使用随机安装 Token；页面内可读，因此不是强身份认证。
+- 公网建议在 Cloudflare Tunnel 前增加正式身份认证。
 - Cloudflared 使用出站连接，不要求公网入站端口。
 
-实现状态、架构和已知限制见 [PLAN.md](PLAN.md)。
+架构和验收状态见 [PLAN.md](PLAN.md)。

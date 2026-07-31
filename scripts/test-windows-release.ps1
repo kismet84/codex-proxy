@@ -19,7 +19,7 @@ $runner = $null
 $resolvedTest = [IO.Path]::GetFullPath($testRoot)
 $resolvedRelease = [IO.Path]::GetFullPath($releaseRoot)
 if (-not $resolvedTest.StartsWith($resolvedRelease, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "拒绝清理 release 外目录：$resolvedTest"
+    throw "Refusing to clean a directory outside release: $resolvedTest"
 }
 
 if (Test-Path $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
@@ -38,7 +38,7 @@ try {
 
     & $winPs -NoProfile -ExecutionPolicy Bypass -File (Join-Path $packageDir 'install.ps1') `
         -InstallDir $installDir -Port $port -SkipStartup -SkipFirewall -SkipTunnel
-    if ($LASTEXITCODE -ne 0) { throw "安装器退出码：$LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { throw "Installer exit code: $LASTEXITCODE" }
 
     $startScript = Join-Path $installDir 'start.ps1'
     $runner = Start-Process -FilePath $winPs `
@@ -53,11 +53,11 @@ try {
             break
         } catch {}
     }
-    if (-not $response) { throw '部署包服务未启动。' }
+    if (-not $response) { throw 'Packaged service did not start.' }
 
     $config = Get-Content -Raw (Join-Path $installDir 'install.json') | ConvertFrom-Json
     if ($response.Content -notmatch [regex]::Escape($config.token)) {
-        throw '随机 Token 未注入页面。'
+        throw 'Generated token was not injected into the page.'
     }
 
     [pscustomobject]@{
