@@ -129,9 +129,12 @@ test('independent web UI serves and forwards App Server RPC', async () => {
     await waitForServer(origin);
     const html = await (await fetch(origin)).text();
     assert.match(html, /__CODEX_PROXY_CONFIG__=\{"token":"smoke-token"\}/);
-    assert.match(html, /type="module" src="\/app\.js"/);
+    assert.match(html, /href="\/styles\.css\?v=[^"]+"/);
+    assert.match(html, /type="module" src="\/app\.js\?v=[^"]+"/);
     assert.doesNotMatch(html, /polyfill|chrome-extension/);
-    const apiSource = await (await fetch(`${origin}/api.js`)).text();
+    const apiResponse = await fetch(`${origin}/api.js`);
+    assert.equal(apiResponse.headers.get('cache-control'), 'no-store');
+    const apiSource = await apiResponse.text();
     assert.match(apiSource, /class CodexApi/);
     assert.match(apiSource, /request\('initialize'/);
     assert.deepEqual(await (await fetch(`${origin}/health`)).json(), {

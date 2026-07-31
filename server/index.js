@@ -48,7 +48,8 @@ function send(ws, message) {
 
 const configLiteral = JSON.stringify({ token: SECRET }).replace(/</g, '\\u003c');
 const indexHtml = readFileSync(INDEX_PATH, 'utf8')
-  .replace('__CODEX_PROXY_CONFIG_JSON__', configLiteral);
+  .replace('__CODEX_PROXY_CONFIG_JSON__', configLiteral)
+  .replaceAll('__CODEX_PROXY_ASSET_VERSION__', Date.now().toString(36));
 
 app.get('/', (_req, res) => {
   res.set('Cache-Control', 'no-store').type('html').send(indexHtml);
@@ -65,7 +66,12 @@ body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111;c
 main{max-width:32rem;padding:2rem;text-align:center}p{color:#999}
 </style></head><body><main><h1>连接已被替换</h1><p>另一个页面建立了新连接，请使用最后打开的页面。</p></main></body></html>`);
 });
-app.use(express.static(PUBLIC_DIR, { index: false }));
+app.use(express.static(PUBLIC_DIR, {
+  index: false,
+  etag: false,
+  lastModified: false,
+  setHeaders: (res) => res.set('Cache-Control', 'no-store'),
+}));
 
 apiWss.on('connection', (ws, req) => {
   if (requestToken(req) !== SECRET) {

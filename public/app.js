@@ -361,6 +361,17 @@ function closeSidebar() {
   elements.overlay.hidden = true;
 }
 
+let reconnectTimer = null;
+
+function reconnect() {
+  if (reconnectTimer) return;
+  setStatus('正在重连');
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connect();
+  }, 2000);
+}
+
 async function connect() {
   setStatus('连接中');
   try {
@@ -369,14 +380,19 @@ async function connect() {
     state.api.addEventListener('request', (event) => handleServerRequest(event.detail));
     state.api.addEventListener('close', () => {
       state.connected = false;
-      setStatus('已断开', 'error');
+      reconnect();
     });
     await state.api.connect();
     state.connected = true;
     setStatus('已连接', 'ready');
+  } catch (error) {
+    toast(error.message);
+    reconnect();
+    return;
+  }
+  try {
     await Promise.all([loadChoices(), loadThreads()]);
   } catch (error) {
-    setStatus('连接失败', 'error');
     toast(error.message);
   }
 }

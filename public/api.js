@@ -27,6 +27,7 @@ export class CodexApi extends EventTarget {
             settled = true;
             resolve();
           } catch (error) {
+            socket.close();
             reject(error);
           }
           return;
