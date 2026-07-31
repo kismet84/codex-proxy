@@ -1,0 +1,80 @@
+param(
+    [string]$ZipPath = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$releaseRoot = Join-Path $projectRoot 'release'
+if (-not $ZipPath) {
+    $ZipPath = Get-ChildItem $releaseRoot -Filter 'CodexProxy-*-windows-x64.zip' |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+
+$testRoot = Join-Path $releaseRoot '.validation'
+$installDir = Join-Path $testRoot 'installed'
+$winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$runner = $null
+
+$resolvedTest = [IO.Path]::GetFullPath($testRoot)
+$resolvedRelease = [IO.Path]::GetFullPath($releaseRoot)
+if (-not $resolvedTest.StartsWith($resolvedRelease, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "拒绝清理 release 外目录：$resolvedTest"
+}
+
+if (Test-Path $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+New-Item -ItemType Directory -Path $testRoot | Out-Null
+
+try {
+    Expand-Archive -LiteralPath $ZipPath -DestinationPath $testRoot
+    $packageDir = Get-ChildItem $testRoot -Directory |
+        Where-Object Name -Like 'CodexProxy-*' |
+        Select-Object -First 1 -ExpandProperty FullName
+
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $listener.Stop()
+
+    & $winPs -NoProfile -ExecutionPolicy Bypass -File (Join-Path $packageDir 'install.ps1') `
+        -InstallDir $installDir -Port $port -SkipStartup -SkipFirewall -SkipTunnel
+    if ($LASTEXITCODE -ne 0) { throw "安装器退出码：$LASTEXITCODE" }
+
+    $startScript = Join-Path $installDir 'start.ps1'
+    $runner = Start-Process -FilePath $winPs `
+        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$startScript`"") `
+        -WindowStyle Hidden -PassThru
+
+    $response = $null
+    for ($attempt = 0; $attempt -lt 30; $attempt += 1) {
+        Start-Sleep -Milliseconds 500
+        try {
+            $response = Invoke-WebRequest "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 2
+            break
+        } catch {}
+    }
+    if (-not $response) { throw '部署包服务未启动。' }
+
+    $config = Get-Content -Raw (Join-Path $installDir 'install.json') | ConvertFrom-Json
+    if ($response.Content -notmatch [regex]::Escape($config.token)) {
+        throw '随机 Token 未注入页面。'
+    }
+
+    [pscustomobject]@{
+        HttpStatus = $response.StatusCode
+        Port = $port
+        HtmlBytes = $response.RawContentLength
+        EmbeddedNode = (& (Join-Path $installDir 'runtime\node.exe') --version)
+        PackageFiles = (Get-ChildItem $packageDir -Recurse -File | Measure-Object).Count
+        ZipSha256 = (Get-FileHash $ZipPath -Algorithm SHA256).Hash
+    }
+} finally {
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ExecutablePath -and
+            $_.ExecutablePath.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase)
+        } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($runner) { Stop-Process -Id $runner.Id -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+}
