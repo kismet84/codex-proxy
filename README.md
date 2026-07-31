@@ -61,5 +61,3 @@ npm start
 - 浏览器 WebSocket 使用随机安装 Token；页面内可读，因此不是强身份认证。
 - 公网建议在 Cloudflare Tunnel 前增加正式身份认证。
 - Cloudflared 使用出站连接，不要求公网入站端口。
-
-架构和验收状态见 [PLAN.md](PLAN.md)。
