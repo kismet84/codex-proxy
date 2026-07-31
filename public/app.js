@@ -18,6 +18,7 @@ const state = {
   resumedThreadId: null,
   itemElements: new Map(),
   busy: false,
+  activeTurnId: null,
   pendingApproval: null,
 };
 const VISIBLE_ITEM_TYPES = new Set(['userMessage', 'agentMessage', 'plan']);
@@ -25,6 +26,11 @@ const VISIBLE_ITEM_TYPES = new Set(['userMessage', 'agentMessage', 'plan']);
 function setStatus(label, kind = '') {
   elements.status.className = `status ${kind}`;
   elements.status.querySelector('span').textContent = label;
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  elements.sendButton.disabled = busy || !state.connected;
 }
 
 function toast(message) {
@@ -200,36 +206,34 @@ async function ensureThread() {
 }
 
 async function sendPrompt(text) {
-  const localItem = {
-    type: 'userMessage',
-    id: `local:${crypto.randomUUID()}`,
-    content: [{ type: 'text', text, text_elements: [] }],
-  };
   elements.emptyState.remove();
-  upsertItem(localItem);
-  scrollToBottom();
-  state.busy = true;
-  elements.sendButton.disabled = true;
+  setBusy(true);
   try {
     const threadId = await ensureThread();
-    await state.api.request('turn/start', {
+    const result = await state.api.request('turn/start', {
       threadId,
       input: [{ type: 'text', text, text_elements: [] }],
       model: elements.modelSelect.value || null,
       permissions: elements.permissionSelect.value || null,
     });
+    state.activeTurnId = result.turn.id;
   } catch (error) {
-    state.busy = false;
-    elements.sendButton.disabled = false;
+    state.activeTurnId = null;
+    setBusy(false);
     toast(error.message);
   }
 }
 
 function handleNotification({ method, params }) {
+  if (method === 'turn/completed' && params.turn?.id === state.activeTurnId) {
+    state.activeTurnId = null;
+    setBusy(false);
+    void loadThreads().catch(() => {});
+  }
   if (params?.threadId && state.activeThread && params.threadId !== state.activeThread.id) return;
   if (method === 'turn/started') {
-    state.busy = true;
-    elements.sendButton.disabled = true;
+    state.activeTurnId = params.turn?.id || state.activeTurnId;
+    setBusy(true);
   } else if (
     (method === 'item/started' || method === 'item/completed')
     && VISIBLE_ITEM_TYPES.has(params.item?.type)
@@ -241,10 +245,6 @@ function handleNotification({ method, params }) {
     if (!article) article = upsertItem({ id: params.itemId, type: 'agentMessage', text: '' });
     article.lastElementChild.textContent += params.delta || '';
     scrollToBottom();
-  } else if (method === 'turn/completed') {
-    state.busy = false;
-    elements.sendButton.disabled = false;
-    void loadThreads().catch(() => {});
   } else if (method === 'error' || method === 'warning') {
     toast(params?.message || params?.error?.message || 'Codex 返回错误');
   } else if (method === 'thread/name/updated') {
@@ -380,12 +380,19 @@ async function connect() {
     state.api.addEventListener('request', (event) => handleServerRequest(event.detail));
     state.api.addEventListener('close', () => {
       state.connected = false;
+      state.activeTurnId = null;
+      setBusy(false);
       reconnect();
     });
     await state.api.connect();
     state.connected = true;
+    state.activeTurnId = null;
+    setBusy(false);
     setStatus('已连接', 'ready');
   } catch (error) {
+    state.connected = false;
+    state.activeTurnId = null;
+    setBusy(false);
     toast(error.message);
     reconnect();
     return;
