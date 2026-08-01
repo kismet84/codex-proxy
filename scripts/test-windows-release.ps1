@@ -14,6 +14,7 @@ if (-not $ZipPath) {
 $testRoot = Join-Path $releaseRoot '.validation'
 $installDir = Join-Path $testRoot 'installed'
 $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $runner = $null
 
 $resolvedTest = [IO.Path]::GetFullPath($testRoot)
@@ -40,10 +41,8 @@ try {
         -InstallDir $installDir -Port $port -SkipStartup -SkipFirewall -SkipTunnel
     if ($LASTEXITCODE -ne 0) { throw "Installer exit code: $LASTEXITCODE" }
 
-    $startScript = Join-Path $installDir 'start.ps1'
-    $runner = Start-Process -FilePath $winPs `
-        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$startScript`"") `
-        -WindowStyle Hidden -PassThru
+    $startScript = Join-Path $installDir 'start.vbs'
+    $runner = Start-Process -FilePath $wscript -ArgumentList "`"$startScript`"" -PassThru
 
     $response = $null
     for ($attempt = 0; $attempt -lt 30; $attempt += 1) {
@@ -55,6 +54,18 @@ try {
     }
     if (-not $response) { throw 'Packaged service did not start.' }
 
+    $launchProcessIds = @($runner.Id) + @(
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.ParentProcessId -eq $runner.Id -or
+                ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase))
+            } |
+            Select-Object -ExpandProperty ProcessId
+    )
+    $visibleWindows = Get-Process -Id $launchProcessIds -ErrorAction SilentlyContinue |
+        Where-Object MainWindowHandle -NE 0
+    if ($visibleWindows) { throw 'Packaged launcher opened a visible console window.' }
+
     $config = Get-Content -Raw (Join-Path $installDir 'install.json') | ConvertFrom-Json
     if ($response.Content -notmatch [regex]::Escape($config.token)) {
         throw 'Generated token was not injected into the page.'
@@ -65,6 +76,7 @@ try {
         Port = $port
         HtmlBytes = $response.RawContentLength
         EmbeddedNode = (& (Join-Path $installDir 'runtime\node.exe') --version)
+        VisibleLauncherWindows = 0
         PackageFiles = (Get-ChildItem $packageDir -Recurse -File | Measure-Object).Count
         ZipSha256 = (Get-FileHash $ZipPath -Algorithm SHA256).Hash
     }

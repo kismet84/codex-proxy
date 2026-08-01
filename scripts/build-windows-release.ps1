@@ -51,6 +51,7 @@ New-Item -ItemType Directory -Path (Join-Path $app 'tools') -Force | Out-Null
 Copy-Item $NodeExe (Join-Path $app 'runtime\node.exe')
 Copy-Item $CloudflaredExe (Join-Path $app 'tools\cloudflared.exe')
 Copy-Item (Join-Path $projectRoot 'deploy\windows\start.ps1') $app
+Copy-Item (Join-Path $projectRoot 'deploy\windows\start.vbs') $app
 Copy-Item (Join-Path $projectRoot 'deploy\windows\install.ps1') $staging
 Copy-Item (Join-Path $projectRoot 'deploy\windows\INSTALL.cmd') $staging
 Copy-Item (Join-Path $projectRoot 'deploy\windows\UNINSTALL.cmd') $staging
@@ -59,6 +60,8 @@ Copy-Item (Join-Path $projectRoot 'deploy\windows\README.txt') $staging
 $hashFiles = @(
     'app\runtime\node.exe',
     'app\tools\cloudflared.exe',
+    'app\start.vbs',
+    'app\start.ps1',
     'app\server\index.js',
     'app\public\app.js',
     'app\public\api.js'

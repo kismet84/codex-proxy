@@ -72,6 +72,7 @@ if (-not (Test-Path $nativeManifest)) {
 
 foreach ($required in @(
     (Join-Path $appSource 'runtime\node.exe'),
+    (Join-Path $appSource 'start.vbs'),
     (Join-Path $appSource 'server\index.js'),
     (Join-Path $appSource 'public\index.html')
 )) {
@@ -104,10 +105,10 @@ if (-not $SkipFirewall) {
 }
 
 if (-not $SkipStartup) {
-    $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $startScript = Join-Path $InstallDir 'start.ps1'
-    $action = New-ScheduledTaskAction -Execute $powerShell `
-        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$startScript`"" `
+    $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $startScript = Join-Path $InstallDir 'start.vbs'
+    $action = New-ScheduledTaskAction -Execute $wscript `
+        -Argument "`"$startScript`"" `
         -WorkingDirectory $InstallDir
     $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
