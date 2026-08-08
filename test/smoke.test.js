@@ -131,12 +131,20 @@ test('independent web UI serves and forwards App Server RPC', async () => {
     assert.match(html, /__CODEX_PROXY_CONFIG__=\{"token":"smoke-token"\}/);
     assert.match(html, /href="\/styles\.css\?v=[^"]+"/);
     assert.match(html, /type="module" src="\/app\.js\?v=[^"]+"/);
+    assert.match(html, /id="refresh"[^>]+aria-label="刷新会话"/);
+    assert.match(html, /id="effortSelect"[^>]+aria-label="推理强度"/);
     assert.doesNotMatch(html, /polyfill|chrome-extension/);
     const apiResponse = await fetch(`${origin}/api.js`);
     assert.equal(apiResponse.headers.get('cache-control'), 'no-store');
     const apiSource = await apiResponse.text();
     assert.match(apiSource, /class CodexApi/);
     assert.match(apiSource, /request\('initialize'/);
+    const appSource = await (await fetch(`${origin}/app.js`)).text();
+    assert.match(appSource, /REFRESH_INTERVAL_MS = 30000/);
+    assert.match(appSource, /visibilitychange/);
+    assert.match(appSource, /request\('fs\/watch'/);
+    assert.match(appSource, /method === 'fs\/changed'/);
+    assert.match(appSource, /effort: elements\.effortSelect\.value \|\| null/);
     assert.deepEqual(await (await fetch(`${origin}/health`)).json(), {
       ok: true,
       nativeHostConnected: false,

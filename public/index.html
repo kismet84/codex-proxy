@@ -34,14 +34,21 @@
           <strong id="threadTitle">新会话</strong>
           <span id="threadMeta">选择会话或直接发送消息</span>
         </div>
-        <label>
-          <span class="sr-only">模型</span>
-          <select id="modelSelect" aria-label="模型"><option value="">默认模型</option></select>
-        </label>
-        <label>
-          <span class="sr-only">权限</span>
-          <select id="permissionSelect" aria-label="权限配置"><option value="">默认权限</option></select>
-        </label>
+        <button class="icon-button" id="refresh" type="button" aria-label="刷新会话" title="刷新会话" disabled>↻</button>
+        <div class="toolbar-controls">
+          <label>
+            <span class="sr-only">模型</span>
+            <select id="modelSelect" aria-label="模型"><option value="">默认模型</option></select>
+          </label>
+          <label>
+            <span class="sr-only">推理强度</span>
+            <select id="effortSelect" aria-label="推理强度"><option value="">默认推理</option></select>
+          </label>
+          <label>
+            <span class="sr-only">权限</span>
+            <select id="permissionSelect" aria-label="权限配置"><option value="">默认权限</option></select>
+          </label>
+        </div>
       </header>
 
       <section class="messages" id="messages" aria-live="polite">

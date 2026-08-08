@@ -4,15 +4,16 @@ const config = globalThis.__CODEX_PROXY_CONFIG__;
 const elements = Object.fromEntries(
   [
     'status', 'threadList', 'searchThreads', 'newThread', 'threadTitle', 'threadMeta',
-    'modelSelect', 'permissionSelect', 'messages', 'emptyState', 'composer', 'prompt',
+    'modelSelect', 'effortSelect', 'permissionSelect', 'messages', 'emptyState', 'composer', 'prompt',
     'sendButton', 'sidebar', 'openSidebar', 'closeSidebar', 'overlay', 'approvalDialog',
-    'approvalForm', 'approvalTitle', 'approvalBody', 'approvalActions', 'toast',
+    'approvalForm', 'approvalTitle', 'approvalBody', 'approvalActions', 'toast', 'refresh',
   ].map((id) => [id, document.getElementById(id)]),
 );
 
 const state = {
   api: null,
   connected: false,
+  models: [],
   threads: [],
   activeThread: null,
   resumedThreadId: null,
@@ -20,8 +21,16 @@ const state = {
   busy: false,
   activeTurnId: null,
   pendingApproval: null,
+  turnsFingerprint: '',
+  threadLoadId: 0,
+  refreshing: false,
+  refreshPending: false,
+  watchId: null,
+  watchedPath: null,
+  fileRefreshTimer: null,
 };
 const VISIBLE_ITEM_TYPES = new Set(['userMessage', 'agentMessage', 'plan']);
+const REFRESH_INTERVAL_MS = 30000;
 
 function setStatus(label, kind = '') {
   elements.status.className = `status ${kind}`;
@@ -31,6 +40,7 @@ function setStatus(label, kind = '') {
 function setBusy(busy) {
   state.busy = busy;
   elements.sendButton.disabled = busy || !state.connected;
+  elements.refresh.disabled = state.refreshing || !state.connected;
 }
 
 function toast(message) {
@@ -101,7 +111,14 @@ function upsertItem(item, append = true) {
   return article;
 }
 
-function renderTurns(turns) {
+function turnsFingerprint(turns) {
+  return JSON.stringify(turns.flatMap((turn) => (turn.items || [])
+    .filter((item) => VISIBLE_ITEM_TYPES.has(item.type))
+    .map((item) => [item.id, item.type, itemText(item)])));
+}
+
+function renderTurns(turns, scroll = true) {
+  const previousScrollTop = elements.messages.scrollTop;
   state.itemElements.clear();
   elements.messages.replaceChildren();
   const ordered = [...turns].sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
@@ -111,7 +128,8 @@ function renderTurns(turns) {
     }
   }
   if (state.itemElements.size === 0) elements.messages.append(elements.emptyState);
-  scrollToBottom();
+  if (scroll) scrollToBottom();
+  else elements.messages.scrollTop = previousScrollTop;
 }
 
 function scrollToBottom() {
@@ -134,8 +152,8 @@ async function loadChoices() {
     state.api.request('model/list', { limit: 100 }),
     state.api.request('permissionProfile/list', { limit: 100 }),
   ]);
-  for (const model of models.data || []) {
-    if (model.hidden) continue;
+  state.models = (models.data || []).filter((model) => !model.hidden);
+  for (const model of state.models) {
     const option = new Option(model.displayName || model.model, model.model);
     option.selected = model.isDefault;
     elements.modelSelect.add(option);
@@ -144,10 +162,52 @@ async function loadChoices() {
     if (!permission.allowed) continue;
     elements.permissionSelect.add(new Option(permission.description || permission.id, permission.id));
   }
+  renderEfforts();
+}
+
+function renderEfforts() {
+  const previous = elements.effortSelect.value;
+  const model = state.models.find((entry) => entry.model === elements.modelSelect.value)
+    || state.models.find((entry) => entry.isDefault);
+  const efforts = model?.supportedReasoningEfforts || [];
+  elements.effortSelect.replaceChildren(new Option('默认推理', ''));
+  for (const effort of efforts) {
+    elements.effortSelect.add(new Option(effort.reasoningEffort, effort.reasoningEffort));
+  }
+  if (efforts.some((effort) => effort.reasoningEffort === previous)) {
+    elements.effortSelect.value = previous;
+  }
+}
+
+async function stopThreadWatch() {
+  const watchId = state.watchId;
+  state.watchId = null;
+  state.watchedPath = null;
+  if (watchId && state.connected) {
+    await state.api.request('fs/unwatch', { watchId });
+  }
+}
+
+async function watchThread(thread, loadId = state.threadLoadId) {
+  if (!thread?.path || !state.connected || state.watchedPath === thread.path) return;
+  await stopThreadWatch().catch(() => {});
+  if (loadId !== state.threadLoadId || state.activeThread?.id !== thread.id) return;
+  const watchId = `thread:${thread.id}`;
+  await state.api.request('fs/unwatch', { watchId }).catch(() => {});
+  await state.api.request('fs/watch', { watchId, path: thread.path });
+  if (loadId !== state.threadLoadId || state.activeThread?.id !== thread.id) {
+    await state.api.request('fs/unwatch', { watchId }).catch(() => {});
+    return;
+  }
+  state.watchId = watchId;
+  state.watchedPath = thread.path;
 }
 
 async function selectThread(threadId) {
   if (!state.connected) return;
+  const loadId = ++state.threadLoadId;
+  state.activeThread = state.threads.find((thread) => thread.id === threadId) || { id: threadId };
+  state.turnsFingerprint = '';
   closeSidebar();
   elements.threadTitle.textContent = '读取会话…';
   elements.threadMeta.textContent = '';
@@ -159,27 +219,81 @@ async function selectThread(threadId) {
         threadId, limit: 30, sortDirection: 'desc', itemsView: 'full',
       }),
     ]);
+    if (loadId !== state.threadLoadId) return;
     state.activeThread = read.thread;
     state.resumedThreadId = null;
     elements.threadTitle.textContent = threadTitle(read.thread);
     elements.threadMeta.textContent = read.thread.cwd || '';
+    state.turnsFingerprint = turnsFingerprint(turns.data || []);
     renderTurns(turns.data || []);
     renderThreads();
+    await watchThread(read.thread, loadId);
   } catch (error) {
     toast(error.message);
   }
 }
 
 function startNewThread() {
+  state.threadLoadId += 1;
+  void stopThreadWatch().catch(() => {});
   state.activeThread = null;
   state.resumedThreadId = null;
   state.itemElements.clear();
+  state.turnsFingerprint = '';
   elements.threadTitle.textContent = '新会话';
   elements.threadMeta.textContent = '发送消息后创建';
   elements.messages.replaceChildren(elements.emptyState);
   renderThreads();
   closeSidebar();
   elements.prompt.focus();
+}
+
+async function refresh({ manual = false } = {}) {
+  if (!state.connected) return;
+  if (state.refreshing) {
+    state.refreshPending = true;
+    return;
+  }
+  state.refreshing = true;
+  elements.refresh.disabled = true;
+  elements.refresh.classList.add('refreshing');
+  const threadId = state.activeThread?.id;
+  try {
+    const tasks = [loadThreads()];
+    if (threadId) {
+      tasks.push((async () => {
+        const [read, turns] = await Promise.all([
+          state.api.request('thread/read', { threadId, includeTurns: false }),
+          state.api.request('thread/turns/list', {
+            threadId, limit: 30, sortDirection: 'desc', itemsView: 'full',
+          }),
+        ]);
+        if (state.activeThread?.id !== threadId) return;
+        state.activeThread = read.thread;
+        void watchThread(read.thread).catch(() => {});
+        elements.threadTitle.textContent = threadTitle(read.thread);
+        elements.threadMeta.textContent = read.thread.cwd || '';
+        const fingerprint = turnsFingerprint(turns.data || []);
+        if (fingerprint !== state.turnsFingerprint) {
+          const nearBottom = elements.messages.scrollHeight
+            - elements.messages.scrollTop - elements.messages.clientHeight < 80;
+          state.turnsFingerprint = fingerprint;
+          renderTurns(turns.data || [], nearBottom);
+        }
+      })());
+    }
+    await Promise.all(tasks);
+  } catch (error) {
+    if (manual) toast(error.message);
+  } finally {
+    state.refreshing = false;
+    elements.refresh.disabled = !state.connected;
+    elements.refresh.classList.remove('refreshing');
+    if (state.refreshPending) {
+      state.refreshPending = false;
+      void refresh();
+    }
+  }
 }
 
 async function ensureThread() {
@@ -215,6 +329,7 @@ async function sendPrompt(text) {
       input: [{ type: 'text', text, text_elements: [] }],
       model: elements.modelSelect.value || null,
       permissions: elements.permissionSelect.value || null,
+      effort: elements.effortSelect.value || null,
     });
     state.activeTurnId = result.turn.id;
   } catch (error) {
@@ -225,6 +340,15 @@ async function sendPrompt(text) {
 }
 
 function handleNotification({ method, params }) {
+  if (method === 'fs/changed' && params?.watchId === state.watchId) {
+    if (!state.fileRefreshTimer) {
+      state.fileRefreshTimer = setTimeout(() => {
+        state.fileRefreshTimer = null;
+        void refresh();
+      }, 1000);
+    }
+    return;
+  }
   if (method === 'turn/completed' && params.turn?.id === state.activeTurnId) {
     state.activeTurnId = null;
     setBusy(false);
@@ -238,9 +362,11 @@ function handleNotification({ method, params }) {
     (method === 'item/started' || method === 'item/completed')
     && VISIBLE_ITEM_TYPES.has(params.item?.type)
   ) {
+    state.turnsFingerprint = '';
     upsertItem(params.item);
     scrollToBottom();
   } else if (method === 'item/agentMessage/delta') {
+    state.turnsFingerprint = '';
     let article = state.itemElements.get(params.itemId);
     if (!article) article = upsertItem({ id: params.itemId, type: 'agentMessage', text: '' });
     article.lastElementChild.textContent += params.delta || '';
@@ -381,6 +507,8 @@ async function connect() {
     state.api.addEventListener('close', () => {
       state.connected = false;
       state.activeTurnId = null;
+      state.watchId = null;
+      state.watchedPath = null;
       setBusy(false);
       reconnect();
     });
@@ -399,13 +527,16 @@ async function connect() {
   }
   try {
     await Promise.all([loadChoices(), loadThreads()]);
+    if (state.activeThread) await watchThread(state.activeThread);
   } catch (error) {
     toast(error.message);
   }
 }
 
 elements.searchThreads.addEventListener('input', renderThreads);
+elements.modelSelect.addEventListener('change', renderEfforts);
 elements.newThread.addEventListener('click', startNewThread);
+elements.refresh.addEventListener('click', () => void refresh({ manual: true }));
 elements.openSidebar.addEventListener('click', openSidebar);
 elements.closeSidebar.addEventListener('click', closeSidebar);
 elements.overlay.addEventListener('click', closeSidebar);
@@ -433,5 +564,11 @@ elements.approvalForm.addEventListener('submit', (event) => {
   answerApproval(action);
   elements.approvalDialog.close();
 });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void refresh();
+});
+setInterval(() => {
+  if (document.visibilityState === 'visible') void refresh();
+}, REFRESH_INTERVAL_MS);
 
 void connect();

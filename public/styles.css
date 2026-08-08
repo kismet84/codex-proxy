@@ -24,6 +24,9 @@ button { cursor: pointer; }
 
 .icon-button { display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 9px; background: transparent; font-size: 20px; }
 .icon-button:hover { background: #292929; }
+.icon-button:disabled { opacity: .45; cursor: default; }
+#refresh.refreshing { animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .search { display: flex; align-items: center; gap: 8px; margin: 12px; padding: 0 11px; border: 1px solid #333; border-radius: 10px; background: #202020; color: #777; }
 .search input { width: 100%; padding: 10px 0; border: 0; outline: 0; background: transparent; color: #eee; }
 .thread-list { overflow: auto; padding: 0 8px 12px; }
@@ -37,6 +40,9 @@ button { cursor: pointer; }
 .thread-heading { display: grid; flex: 1; min-width: 0; }
 .thread-heading strong, .thread-heading span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-heading span { color: #777; font-size: 12px; }
+.toolbar-controls { display: grid; grid-template-columns: minmax(110px, 180px) minmax(90px, 120px) minmax(110px, 180px); gap: 10px; }
+.toolbar-controls label { min-width: 0; }
+.toolbar-controls select { width: 100%; }
 select { max-width: 180px; padding: 8px 28px 8px 10px; border: 1px solid #333; border-radius: 9px; outline: 0; background: #1d1d1d; }
 
 .messages { overflow: auto; padding: 28px max(20px, calc((100% - 820px) / 2)); }
@@ -80,9 +86,9 @@ dialog footer button { padding: 9px 13px; border: 1px solid #3a3a3a; border-radi
   .sidebar.open { transform: translateX(0); }
   .chat { height: 100%; }
   .mobile-only { display: grid; }
-  .toolbar { min-height: 58px; padding: 9px 10px; }
-  .toolbar select { width: 108px; }
-  #permissionSelect { display: none; }
+  .toolbar { flex-wrap: wrap; min-height: 58px; padding: 9px 10px; }
+  .toolbar-controls { flex: 1 0 100%; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .toolbar-controls select { max-width: none; padding-inline: 8px 22px; }
   .messages { padding: 20px 16px; }
   .composer { width: calc(100% - 20px); margin-bottom: max(10px, env(safe-area-inset-bottom)); }
 }
