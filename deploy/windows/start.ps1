@@ -5,6 +5,7 @@ $configPath = Join-Path $appRoot 'install.json'
 $config = Get-Content -Raw $configPath | ConvertFrom-Json
 
 $env:PORT = [string]$config.port
+$env:DESKTOP_PORT = [string]$config.desktopPort
 $env:TOKEN = [string]$config.token
 
 Set-Location $appRoot

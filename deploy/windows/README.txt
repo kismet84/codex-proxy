@@ -20,8 +20,17 @@ Codex Proxy Windows x64 一键部署包
 4. 双击 INSTALL.cmd。安装器会注册 Cloudflared Windows 服务。
 5. 安装后删除 tunnel-token.txt；不要分享含 Token 的文件。
 
+安装完成后，控制台会显示 Codex Proxy Access key。浏览器首次访问时用它登录。
+旧版本首次安全升级会轮换旧密钥；之后升级保持当前密钥。
+
+安装器会让 Codex Desktop 和网页连接同一个 App Server。安装后必须完全退出
+Codex Desktop（包括后台进程）并重新打开，环境变量才会生效。无需 Remote Control
+配对。Desktop 与手机可打开同一会话，共享消息和事件。
+
 若目标机已存在 Cloudflared 服务，安装器不会覆盖它。
 
 卸载：
 - 双击 UNINSTALL.cmd。
+- 若安装前已配置 CODEX_APP_SERVER_WS_URL，卸载会恢复旧值；否则删除本安装值。
+- 卸载后完全退出并重开 Codex Desktop，恢复其原连接方式。
 - 卸载器不会删除 Cloudflared，避免影响同机其他 Tunnel。

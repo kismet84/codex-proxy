@@ -35,6 +35,16 @@ const READ_CACHE_METHODS = new Set([
   'permissionProfile/list',
   'plugin/installed',
 ]);
+const HOST_INITIALIZE_PARAMS = {
+  clientInfo: { name: 'codex-proxy-host', title: 'Codex Proxy Host', version: CLIENT_VERSION },
+  capabilities: {
+    experimentalApi: true,
+    requestAttestation: false,
+    mcpServerOpenaiFormElicitation: false,
+    optOutNotificationMethods: [],
+  },
+};
+const RECONNECT_DELAY_MS = 3000;
 
 function trimHistoryPayload(result) {
   for (const page of [result?.initialTurnsPage, result]) {
@@ -73,21 +83,70 @@ export class CodexBridge {
     this.nativeRequestId = 0;
     this.nativeRequests = new Map();
     this.appSocket = null;
+    this.appSocketOpenPromise = null;
+    this.appSocketReject = null;
     this.appClients = new Set();
+    this.clientKinds = new Map();
+    this.clientThreads = new Map();
     this.appQueue = [];
     this.appRequests = new Map();
     this.serverRequests = new Map();
     this.pendingServerRequests = new Map();
     this.resumeCache = new Map();
     this.resumeWaiters = new Map();
+    this.trackedThreadIds = new Set();
     this.pendingDelta = null;
     this.deltaTimer = null;
     this.readCache = new Map();
     this.appRequestId = 0;
+    this.internalRequestId = 0;
+    this.internalRequests = new Map();
     this.initializeResponse = null;
     this.lastInitializeResponse = null;
     this.initializeRequestId = null;
     this.initializeWaiters = [];
+    this.startPromise = null;
+    this.reconnectTimer = null;
+    this.destroyed = false;
+    this.debug = false;
+  }
+
+  async start(clientId = 'codex-proxy', restart = false, debug = false) {
+    this.clientId = clientId;
+    this.debug = debug;
+    this.destroyed = false;
+    if (!restart && this.initializeResponse && this.appSocket?.readyState === WebSocket.OPEN) {
+      return this.runtime;
+    }
+    if (this.startPromise) return this.startPromise;
+
+    this.startPromise = (async () => {
+      const runtime = await this.connect(clientId, restart);
+      await this.ensureAppSocket(debug);
+      if (!this.initializeResponse) {
+        const result = await this.requestInternal('initialize', HOST_INITIALIZE_PARAMS);
+        this.initializeResponse = { result };
+        this.lastInitializeResponse = this.initializeResponse;
+        this.sendApp({ method: 'initialized', params: {} });
+      }
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      return runtime;
+    })();
+
+    try {
+      return await this.startPromise;
+    } catch (error) {
+      this.scheduleReconnect();
+      throw error;
+    } finally {
+      this.startPromise = null;
+    }
+  }
+
+  async request(method, params = null, timeoutMs = 30000) {
+    await this.start(this.clientId, false, this.debug);
+    return this.requestInternal(method, params, timeoutMs);
   }
 
   async connect(clientId = 'codex-proxy', restart = false) {
@@ -112,22 +171,20 @@ export class CodexBridge {
     return runtime;
   }
 
-  attachClient(client, debug = false) {
+  attachClient(client, debug = false, kind = 'browser') {
     if (!this.appServerUrl) throw new Error('Codex App is not ready');
     this.appClients.add(client);
-    this.ensureAppSocket(debug);
-    for (const [id, pending] of this.pendingServerRequests) {
-      if (pending.client != null || client.readyState !== WebSocket.OPEN) continue;
-      pending.client = client;
-      const ids = this.serverRequests.get(client) || new Set();
-      ids.add(id);
-      this.serverRequests.set(client, ids);
-      client.send(pending.serialized);
-    }
+    this.clientKinds.set(client, kind);
+    this.clientThreads.set(client, new Set());
+    void this.ensureAppSocket(debug).catch(() => {});
+    this.assignPendingServerRequests();
 
     client.on('message', (data) => this.forwardClientMessage(client, data, debug));
     client.on('close', () => {
       this.appClients.delete(client);
+      this.clientKinds.delete(client);
+      const ownedThreads = this.clientThreads.get(client) || new Set();
+      this.clientThreads.delete(client);
       this.initializeWaiters = this.initializeWaiters.filter((waiter) => waiter.client !== client);
       for (const [threadId, waiters] of this.resumeWaiters) {
         const remaining = waiters.filter((waiter) => waiter.client !== client);
@@ -139,16 +196,65 @@ export class CodexBridge {
         if (pending?.client === client) pending.client = null;
       }
       this.serverRequests.delete(client);
+      this.assignPendingServerRequests();
       for (const [id, request] of this.appRequests) {
-        if (request.client === client) this.appRequests.delete(id);
+        if (request.client !== client) continue;
+        if (request.method === 'thread/start' || request.method === 'thread/fork') request.client = null;
+        else this.appRequests.delete(id);
+      }
+      for (const threadId of ownedThreads) {
+        if (!this.hasThreadOwner(threadId)) this.releaseThread(threadId);
       }
     });
   }
 
+  attachDesktopClient(client, debug = false) {
+    const queue = [];
+    let closed = false;
+    const buffer = (data) => queue.push(data);
+    const markClosed = () => { closed = true; };
+    client.on('message', buffer);
+    client.once('close', markClosed);
+    const ready = (async () => {
+      await this.start(this.clientId, false, debug);
+      client.off('message', buffer);
+      client.off('close', markClosed);
+      if (closed || client.readyState !== WebSocket.OPEN) throw new Error('Desktop client disconnected');
+      this.attachClient(client, debug, 'desktop');
+      for (const data of queue) this.forwardClientMessage(client, data, debug);
+    })();
+
+    ready.catch((error) => {
+      client.off('message', buffer);
+      client.off('close', markClosed);
+      if (client.readyState === WebSocket.OPEN) client.close(1011, 'Codex App unavailable');
+      if (debug) console.warn(`[bridge] Desktop relay failed: ${error.message}`);
+    });
+    return ready;
+  }
+
   ensureAppSocket(debug) {
-    if (this.appSocket) return;
+    if (this.appSocket?.readyState === WebSocket.OPEN) return Promise.resolve();
+    if (this.appSocketOpenPromise) return this.appSocketOpenPromise;
     const socket = new WebSocket(this.appServerUrl, { origin: `chrome-extension://${EXTENSION_ID}` });
     this.appSocket = socket;
+    let opened = false;
+    this.appSocketOpenPromise = new Promise((resolve, reject) => {
+      this.appSocketReject = reject;
+      socket.once('open', () => {
+        opened = true;
+        this.appSocketOpenPromise = null;
+        this.appSocketReject = null;
+        resolve();
+      });
+      socket.once('error', (error) => {
+        if (!opened) {
+          this.appSocketOpenPromise = null;
+          this.appSocketReject = null;
+          reject(error);
+        }
+      });
+    });
     socket.on('open', () => {
       for (const message of this.appQueue.splice(0)) socket.send(message);
     });
@@ -156,6 +262,9 @@ export class CodexBridge {
     socket.on('close', (code, reason) => {
       if (this.appSocket !== socket) return;
       console.warn(`[bridge] Codex App closed (${code}): ${reason.toString() || 'no reason'}`);
+      if (!opened) this.appSocketReject?.(new Error('Codex App connection closed'));
+      this.appSocketOpenPromise = null;
+      this.appSocketReject = null;
       this.appSocket = null;
       this.initializeResponse = null;
       this.initializeRequestId = null;
@@ -166,18 +275,111 @@ export class CodexBridge {
       this.pendingServerRequests.clear();
       this.resumeCache.clear();
       this.resumeWaiters.clear();
+      this.trackedThreadIds.clear();
+      this.clientThreads.clear();
+      this.clientKinds.clear();
       if (this.deltaTimer) clearTimeout(this.deltaTimer);
       this.deltaTimer = null;
       this.pendingDelta = null;
       this.readCache.clear();
+      for (const request of this.internalRequests.values()) {
+        clearTimeout(request.timeout);
+        request.reject(new Error('Codex App disconnected'));
+      }
+      this.internalRequests.clear();
       this.connected = false;
       this.runtime = null;
       this.appServerUrl = null;
       for (const client of this.appClients) {
         if (client.readyState === WebSocket.OPEN) client.close(1011, 'Codex App disconnected');
       }
+      if (!socket.intentionalClose) this.scheduleReconnect();
     });
     socket.on('error', (error) => console.error(`[bridge] Codex App error: ${error.message}`));
+    return this.appSocketOpenPromise;
+  }
+
+  sendApp(message) {
+    const serialized = JSON.stringify(message);
+    if (this.appSocket?.readyState === WebSocket.OPEN) this.appSocket.send(serialized);
+    else this.appQueue.push(serialized);
+  }
+
+  requestInternal(method, params, timeoutMs = 30000) {
+    const id = `host:${++this.internalRequestId}`;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.internalRequests.delete(id);
+        reject(new Error(`${method} timed out`));
+      }, timeoutMs);
+      timeout.unref?.();
+      this.internalRequests.set(id, { method, resolve, reject, timeout });
+      this.sendApp({ id, method, params });
+    });
+  }
+
+  releaseThread(threadId) {
+    this.resumeCache.delete(threadId);
+    this.trackedThreadIds.delete(threadId);
+    if (!threadId || this.appSocket?.readyState !== WebSocket.OPEN) return;
+    void this.requestInternal('thread/unsubscribe', { threadId }).catch((error) => {
+      if (this.debug) console.warn(`[bridge] thread release failed: ${error.message}`);
+    });
+  }
+
+  hasThreadOwner(threadId, except = null) {
+    return [...this.clientThreads].some(
+      ([client, threadIds]) => client !== except
+        && client.readyState === WebSocket.OPEN
+        && threadIds.has(threadId),
+    );
+  }
+
+  requestClient() {
+    const clients = [...this.appClients].filter(
+      (client) => client.readyState === WebSocket.OPEN,
+    );
+    return clients.find((client) => this.clientKinds.get(client) === 'browser')
+      || clients[0]
+      || null;
+  }
+
+  assignPendingServerRequests() {
+    const client = this.requestClient();
+    if (!client) return;
+    for (const [id, pending] of this.pendingServerRequests) {
+      if (pending.client != null) continue;
+      pending.client = client;
+      const ids = this.serverRequests.get(client) || new Set();
+      ids.add(id);
+      this.serverRequests.set(client, ids);
+      client.send(pending.serialized);
+    }
+  }
+
+  trackClientThread(client, threadId) {
+    if (!threadId || !client || client.readyState !== WebSocket.OPEN) return false;
+    const threadIds = this.clientThreads.get(client);
+    if (!threadIds) return false;
+    threadIds.add(threadId);
+    this.trackedThreadIds.add(threadId);
+    return true;
+  }
+
+  untrackClientThread(client, threadId) {
+    this.clientThreads.get(client)?.delete(threadId);
+    if (!this.hasThreadOwner(threadId)) this.trackedThreadIds.delete(threadId);
+  }
+
+  scheduleReconnect() {
+    if (this.destroyed || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.start(this.clientId, false, this.debug).catch((error) => {
+        console.warn(`[bridge] reconnect failed: ${error.message}`);
+      });
+    }, RECONNECT_DELAY_MS);
+    this.reconnectTimer.unref?.();
   }
 
   forwardClientMessage(client, data, debug) {
@@ -192,7 +394,7 @@ export class CodexBridge {
         ? ` ${message.params?.path ?? ''}`
         : '';
       console.debug(
-        `${new Date().toISOString()} [bridge] browser -> app: `
+        `${new Date().toISOString()} [bridge] ${this.clientKinds.get(client) || 'client'} -> app: `
         + `${message.method || 'response'} (${message.id ?? 'notification'})${detail}`,
       );
     }
@@ -210,6 +412,7 @@ export class CodexBridge {
       const threadId = message.params?.threadId;
       const cached = this.resumeCache.get(threadId);
       if (cached) {
+        this.trackClientThread(client, threadId);
         this.resumeCache.delete(threadId);
         this.resumeCache.set(threadId, cached);
         client.send(JSON.stringify({ ...cached.response, id: message.id }));
@@ -222,6 +425,25 @@ export class CodexBridge {
         return;
       }
       this.resumeWaiters.set(threadId, [{ client, id: message.id }]);
+    }
+    if (message.method === 'thread/unsubscribe') {
+      const threadId = message.params?.threadId;
+      const waiters = this.resumeWaiters.get(threadId) || [];
+      const wasWaiting = waiters.some((waiter) => waiter.client === client);
+      const remainingWaiters = waiters.filter(
+        (waiter) => waiter.client !== client && waiter.client.readyState === WebSocket.OPEN,
+      );
+      if (remainingWaiters.length > 0) this.resumeWaiters.set(threadId, remainingWaiters);
+      else if (waiters.length > 0) this.resumeWaiters.delete(threadId);
+      if (
+        message.id != null
+        && (wasWaiting || remainingWaiters.length > 0 || this.hasThreadOwner(threadId, client))
+      ) {
+        this.untrackClientThread(client, threadId);
+        client.send(JSON.stringify({ id: message.id, result: { status: 'unsubscribed' } }));
+        return;
+      }
+      this.resumeCache.delete(message.params?.threadId);
     }
     const readCacheKey = READ_CACHE_METHODS.has(message.method)
       ? `${message.method}\n${JSON.stringify(message.params ?? null)}`
@@ -237,6 +459,7 @@ export class CodexBridge {
       client.send(JSON.stringify({ ...this.initializeResponse, id: message.id }));
       return;
     }
+    if (message.method === 'initialized' && this.initializeResponse) return;
     if (message.method === 'initialize') {
       this.initializeWaiters.push({ client, id: message.id });
       if (this.initializeRequestId != null) return;
@@ -280,6 +503,21 @@ export class CodexBridge {
       return;
     }
     this.flushDelta();
+    const internalRequest = message.id == null || typeof message.method === 'string'
+      ? null
+      : this.internalRequests.get(message.id);
+    if (internalRequest) {
+      this.internalRequests.delete(message.id);
+      clearTimeout(internalRequest.timeout);
+      if (message.error) {
+        const error = new Error(message.error.message || `${internalRequest.method} failed`);
+        error.code = message.error.code;
+        internalRequest.reject(error);
+      } else {
+        internalRequest.resolve(message.result);
+      }
+      return;
+    }
     const responseRequest = message.id == null ? null : this.appRequests.get(message.id);
     if (
       !message.error
@@ -305,7 +543,7 @@ export class CodexBridge {
     }
 
     if (message.id != null && typeof message.method === 'string') {
-      const client = [...this.appClients].find((candidate) => candidate.readyState === WebSocket.OPEN);
+      const client = this.requestClient();
       if (!client) {
         if (this.appSocket?.readyState === WebSocket.OPEN) {
           this.appSocket.send(JSON.stringify({
@@ -345,6 +583,15 @@ export class CodexBridge {
         return;
       }
       if (request.method === 'thread/resume' && request.threadId && !message.error) {
+        const liveWaiters = (this.resumeWaiters.get(request.threadId) || []).filter(
+          (waiter) => waiter.client.readyState === WebSocket.OPEN,
+        );
+        for (const waiter of liveWaiters) this.trackClientThread(waiter.client, request.threadId);
+        if (liveWaiters.length === 0) {
+          this.resumeWaiters.delete(request.threadId);
+          if (!this.hasThreadOwner(request.threadId)) this.releaseThread(request.threadId);
+          return;
+        }
         this.resumeCache.delete(request.threadId);
         this.resumeCache.set(request.threadId, {
           response: message,
@@ -354,6 +601,19 @@ export class CodexBridge {
         while (this.resumeCache.size > RESUME_CACHE_LIMIT) {
           this.resumeCache.delete(this.resumeCache.keys().next().value);
         }
+      }
+      if (!message.error && (request.method === 'thread/start' || request.method === 'thread/fork')) {
+        const threadId = message.result?.thread?.id || message.result?.threadId;
+        if (threadId) {
+          if (!this.trackClientThread(request.client, threadId)) {
+            this.trackedThreadIds.add(threadId);
+            this.releaseThread(threadId);
+            return;
+          }
+        }
+      }
+      if (!message.error && request.method === 'thread/unsubscribe') {
+        this.untrackClientThread(request.client, request.threadId);
       }
       if (request.method === 'thread/resume') {
         const cached = this.resumeCache.get(request.threadId);
@@ -371,7 +631,7 @@ export class CodexBridge {
           this.readCache.delete(this.readCache.keys().next().value);
         }
       }
-      if (request.client.readyState === WebSocket.OPEN) {
+      if (request.client?.readyState === WebSocket.OPEN) {
         request.client.send(JSON.stringify({ ...message, id: request.id }));
       }
       return;
@@ -420,7 +680,11 @@ export class CodexBridge {
 
   closeAppSocket(closeClients = false) {
     const socket = this.appSocket;
+    if (socket) socket.intentionalClose = true;
     this.appSocket = null;
+    this.appSocketReject?.(new Error('Codex App connection closed'));
+    this.appSocketOpenPromise = null;
+    this.appSocketReject = null;
     this.initializeResponse = null;
     this.initializeRequestId = null;
     this.initializeWaiters.length = 0;
@@ -430,10 +694,18 @@ export class CodexBridge {
     this.pendingServerRequests.clear();
     this.resumeCache.clear();
     this.resumeWaiters.clear();
+    this.trackedThreadIds.clear();
+    this.clientThreads.clear();
+    this.clientKinds.clear();
     if (this.deltaTimer) clearTimeout(this.deltaTimer);
     this.deltaTimer = null;
     this.pendingDelta = null;
     this.readCache.clear();
+    for (const request of this.internalRequests.values()) {
+      clearTimeout(request.timeout);
+      request.reject(new Error('Codex App connection closed'));
+    }
+    this.internalRequests.clear();
     socket?.close();
     if (closeClients) {
       for (const client of this.appClients) {
@@ -547,9 +819,13 @@ export class CodexBridge {
     this.appServerUrl = null;
     for (const request of this.nativeRequests.values()) request.reject(error);
     this.nativeRequests.clear();
+    this.scheduleReconnect();
   }
 
   destroy() {
+    this.destroyed = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     this.closeAppSocket(true);
     this.connected = false;
     this.runtime = null;

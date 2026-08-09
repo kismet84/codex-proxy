@@ -6,11 +6,21 @@
   <meta name="color-scheme" content="dark">
   <title>Codex Proxy</title>
   <link rel="stylesheet" href="/styles.css?v=__CODEX_PROXY_ASSET_VERSION__">
-  <script>globalThis.__CODEX_PROXY_CONFIG__=__CODEX_PROXY_CONFIG_JSON__;</script>
   <script type="module" src="/app.js?v=__CODEX_PROXY_ASSET_VERSION__"></script>
 </head>
 <body>
-  <div class="shell">
+  <section class="login-view" id="loginView">
+    <form class="login-card" id="loginForm">
+      <span>Codex Proxy</span>
+      <h1>登录 Codex Proxy</h1>
+      <p>输入安装器显示的访问密钥。密钥只用于本次登录，不会保存到浏览器。</p>
+      <input id="accessKey" name="accessKey" type="password" autocomplete="current-password" required aria-label="访问密钥" placeholder="访问密钥">
+      <button type="submit">登录</button>
+      <small id="loginError" role="alert"></small>
+    </form>
+  </section>
+
+  <div class="shell" id="appShell" hidden>
     <aside class="sidebar" id="sidebar">
       <header class="brand">
         <button class="icon-button mobile-only" id="closeSidebar" aria-label="关闭会话列表">×</button>
@@ -24,6 +34,11 @@
         <span>⌕</span>
         <input id="searchThreads" type="search" placeholder="搜索会话" autocomplete="off">
       </label>
+      <section class="host-card" aria-labelledby="hostTitle">
+        <header><strong id="hostTitle">共享宿主</strong><span id="desktopStatus">等待 Desktop</span></header>
+        <p id="desktopHint">完全退出并重开 Codex Desktop 后接入共享宿主</p>
+        <button class="logout" id="logout" type="button">退出登录</button>
+      </section>
       <nav class="thread-list" id="threadList" aria-label="会话列表"></nav>
     </aside>
 
@@ -32,9 +47,14 @@
         <button class="icon-button mobile-only" id="openSidebar" aria-label="打开会话列表">☰</button>
         <div class="thread-heading">
           <strong id="threadTitle">新会话</strong>
-          <span id="threadMeta">选择会话或直接发送消息</span>
+          <span class="thread-subline">
+            <span id="threadMeta">选择会话或直接发送消息</span>
+            <small class="goal-status" id="goalStatus" hidden></small>
+          </span>
         </div>
-        <button class="icon-button" id="refresh" type="button" aria-label="刷新会话" title="刷新会话" disabled>↻</button>
+        <button class="quota-tag" id="refresh" type="button" aria-label="刷新会话和额度" title="点击刷新" disabled>
+          <span>周剩余</span><strong id="weeklyQuota" aria-live="polite">--</strong>
+        </button>
         <div class="toolbar-controls">
           <label>
             <span class="sr-only">模型</span>
@@ -50,6 +70,11 @@
           </label>
         </div>
       </header>
+
+      <aside class="writer-banner" id="writerBanner" hidden>
+        <span>Codex Desktop 尚未接入共享宿主。完全退出并重开 Desktop，再重试。</span>
+        <button id="retryWriter" type="button">重试接管</button>
+      </aside>
 
       <section class="messages" id="messages" aria-live="polite">
         <div class="empty-state" id="emptyState">

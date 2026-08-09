@@ -1,12 +1,14 @@
 import { CodexApi } from './api.js';
 
-const config = globalThis.__CODEX_PROXY_CONFIG__;
 const elements = Object.fromEntries(
   [
     'status', 'threadList', 'searchThreads', 'newThread', 'threadTitle', 'threadMeta',
     'modelSelect', 'effortSelect', 'permissionSelect', 'messages', 'emptyState', 'composer', 'prompt',
     'sendButton', 'sidebar', 'openSidebar', 'closeSidebar', 'overlay', 'approvalDialog',
     'approvalForm', 'approvalTitle', 'approvalBody', 'approvalActions', 'toast', 'refresh',
+    'weeklyQuota', 'goalStatus', 'loginView', 'loginForm', 'accessKey', 'loginError', 'appShell',
+    'desktopStatus', 'desktopHint', 'logout',
+    'writerBanner', 'retryWriter',
   ].map((id) => [id, document.getElementById(id)]),
 );
 
@@ -28,6 +30,12 @@ const state = {
   watchId: null,
   watchedPath: null,
   fileRefreshTimer: null,
+  rateLimits: null,
+  goal: null,
+    authenticated: false,
+    connecting: false,
+    writerBlocked: false,
+    desktopConnected: false,
 };
 const VISIBLE_ITEM_TYPES = new Set(['userMessage', 'agentMessage', 'plan']);
 const REFRESH_INTERVAL_MS = 30000;
@@ -39,8 +47,14 @@ function setStatus(label, kind = '') {
 
 function setBusy(busy) {
   state.busy = busy;
-  elements.sendButton.disabled = busy || !state.connected;
+  elements.sendButton.disabled = busy || !state.connected || state.writerBlocked;
   elements.refresh.disabled = state.refreshing || !state.connected;
+}
+
+function setWriterBlocked(blocked) {
+  state.writerBlocked = blocked;
+  elements.writerBanner.hidden = !blocked;
+  setBusy(state.busy);
 }
 
 function toast(message) {
@@ -153,6 +167,8 @@ async function loadChoices() {
     state.api.request('permissionProfile/list', { limit: 100 }),
   ]);
   state.models = (models.data || []).filter((model) => !model.hidden);
+  elements.modelSelect.replaceChildren(new Option('默认模型', ''));
+  elements.permissionSelect.replaceChildren(new Option('默认权限', ''));
   for (const model of state.models) {
     const option = new Option(model.displayName || model.model, model.model);
     option.selected = model.isDefault;
@@ -163,6 +179,45 @@ async function loadChoices() {
     elements.permissionSelect.add(new Option(permission.description || permission.id, permission.id));
   }
   renderEfforts();
+}
+
+function mergeRateLimits(current, incoming) {
+  if (!incoming) return current;
+  const available = Object.fromEntries(Object.entries(incoming)
+    .filter(([, value]) => value != null));
+  return { ...current, ...available };
+}
+
+function renderWeeklyQuota(snapshot) {
+  const weekly = [snapshot?.primary, snapshot?.secondary]
+    .filter((window) => Number.isFinite(window?.usedPercent))
+    .sort((left, right) => (right.windowDurationMins || 0) - (left.windowDurationMins || 0))[0];
+  if (!weekly) {
+    elements.weeklyQuota.textContent = '--';
+    elements.refresh.title = '点击刷新';
+    return;
+  }
+  const remaining = Math.round(Math.max(0, Math.min(100, 100 - weekly.usedPercent)));
+  elements.weeklyQuota.textContent = `${remaining}%`;
+  elements.refresh.title = weekly.resetsAt
+    ? `点击刷新 · ${new Date(weekly.resetsAt * 1000).toLocaleString('zh-CN')} 重置`
+    : '点击刷新';
+}
+
+async function loadRateLimits() {
+  const result = await state.api.request('account/rateLimits/read');
+  const buckets = result.rateLimitsByLimitId || {};
+  state.rateLimits = buckets.codex || Object.values(buckets)[0] || result.rateLimits || null;
+  renderWeeklyQuota(state.rateLimits);
+}
+
+function renderDesktopStatus(connected) {
+  state.desktopConnected = Boolean(connected);
+  elements.desktopStatus.textContent = state.desktopConnected ? 'Desktop 已连接' : '等待 Desktop';
+  elements.desktopStatus.className = state.desktopConnected ? 'ready' : '';
+  elements.desktopHint.textContent = state.desktopConnected
+    ? 'Desktop 与手机共用同一 App Server'
+    : '完全退出并重开 Codex Desktop 后接入共享宿主';
 }
 
 function renderEfforts() {
@@ -179,6 +234,29 @@ function renderEfforts() {
   }
 }
 
+function compactNumber(value) {
+  if (value >= 10000) return `${Number((value / 10000).toFixed(1))}万`;
+  if (value >= 1000) return `${Number((value / 1000).toFixed(1))}千`;
+  return String(value || 0);
+}
+
+function renderGoal(goal) {
+  state.goal = goal;
+  elements.goalStatus.hidden = !goal;
+  if (!goal) return;
+  const labels = {
+    active: '目标进行中', paused: '目标已暂停', blocked: '目标受阻',
+    usageLimited: '目标额度受限', budgetLimited: '目标预算受限', complete: '目标完成',
+  };
+  const usage = goal.tokenBudget
+    ? ` · ${compactNumber(goal.tokensUsed)}/${compactNumber(goal.tokenBudget)}`
+    : '';
+  elements.goalStatus.textContent = `${labels[goal.status] || '目标模式'}${usage}`;
+  elements.goalStatus.dataset.status = goal.status;
+  const minutes = Math.floor((goal.timeUsedSeconds || 0) / 60);
+  elements.goalStatus.title = `${goal.objective}${minutes ? ` · 已运行 ${minutes} 分钟` : ''}`;
+}
+
 async function stopThreadWatch() {
   const watchId = state.watchId;
   state.watchId = null;
@@ -186,6 +264,16 @@ async function stopThreadWatch() {
   if (watchId && state.connected) {
     await state.api.request('fs/unwatch', { watchId });
   }
+}
+
+function isWriterConflict(error) {
+  return /already has an active writer/i.test(error?.message || '');
+}
+
+async function unsubscribeThread(threadId = state.resumedThreadId) {
+  if (!threadId) return;
+  if (state.resumedThreadId === threadId) state.resumedThreadId = null;
+  if (state.connected) await state.api.request('thread/unsubscribe', { threadId });
 }
 
 async function watchThread(thread, loadId = state.threadLoadId) {
@@ -205,41 +293,82 @@ async function watchThread(thread, loadId = state.threadLoadId) {
 
 async function selectThread(threadId) {
   if (!state.connected) return;
+  if (state.busy && state.activeThread?.id && state.activeThread.id !== threadId) {
+    toast('当前回合完成后再切换会话');
+    return;
+  }
   const loadId = ++state.threadLoadId;
+  const previousThreadId = state.resumedThreadId;
+  if (previousThreadId && previousThreadId !== threadId) {
+    await unsubscribeThread(previousThreadId).catch(() => {});
+  }
+  void stopThreadWatch().catch(() => {});
+  setWriterBlocked(false);
   state.activeThread = state.threads.find((thread) => thread.id === threadId) || { id: threadId };
   state.turnsFingerprint = '';
   closeSidebar();
   elements.threadTitle.textContent = '读取会话…';
   elements.threadMeta.textContent = '';
   elements.messages.replaceChildren();
+  const resumePromise = state.api.request('thread/resume', {
+    threadId,
+    excludeTurns: true,
+    model: elements.modelSelect.value || null,
+    permissions: elements.permissionSelect.value || null,
+  }).then((result) => ({ result }), (error) => ({ error }));
   try {
-    const [read, turns] = await Promise.all([
+    const [read, turns, goal] = await Promise.all([
       state.api.request('thread/read', { threadId, includeTurns: false }),
       state.api.request('thread/turns/list', {
         threadId, limit: 30, sortDirection: 'desc', itemsView: 'full',
       }),
+      state.api.request('thread/goal/get', { threadId }).catch(() => ({ goal: null })),
     ]);
-    if (loadId !== state.threadLoadId) return;
+    const resumed = await resumePromise;
+    if (loadId !== state.threadLoadId) {
+      if (resumed.result) await state.api.request('thread/unsubscribe', { threadId }).catch(() => {});
+      return;
+    }
     state.activeThread = read.thread;
-    state.resumedThreadId = null;
+    if (resumed.result) {
+      state.resumedThreadId = resumed.result.thread.id;
+      if (resumed.result.thread.status?.type === 'active') {
+        state.activeTurnId = null;
+        setBusy(true);
+      }
+    } else if (isWriterConflict(resumed.error)) {
+      setWriterBlocked(true);
+    } else {
+      toast(resumed.error.message);
+    }
     elements.threadTitle.textContent = threadTitle(read.thread);
     elements.threadMeta.textContent = read.thread.cwd || '';
+    renderGoal(goal.goal);
     state.turnsFingerprint = turnsFingerprint(turns.data || []);
     renderTurns(turns.data || []);
     renderThreads();
     await watchThread(read.thread, loadId);
   } catch (error) {
+    const resumed = await resumePromise;
+    if (resumed.result) await state.api.request('thread/unsubscribe', { threadId }).catch(() => {});
     toast(error.message);
   }
 }
 
 function startNewThread() {
+  if (state.busy) {
+    toast('当前回合完成后再新建会话');
+    return;
+  }
   state.threadLoadId += 1;
+  void unsubscribeThread().catch(() => {});
   void stopThreadWatch().catch(() => {});
   state.activeThread = null;
   state.resumedThreadId = null;
+  setWriterBlocked(false);
   state.itemElements.clear();
   state.turnsFingerprint = '';
+  renderGoal(null);
   elements.threadTitle.textContent = '新会话';
   elements.threadMeta.textContent = '发送消息后创建';
   elements.messages.replaceChildren(elements.emptyState);
@@ -259,20 +388,22 @@ async function refresh({ manual = false } = {}) {
   elements.refresh.classList.add('refreshing');
   const threadId = state.activeThread?.id;
   try {
-    const tasks = [loadThreads()];
+    const tasks = [loadThreads(), loadRateLimits()];
     if (threadId) {
       tasks.push((async () => {
-        const [read, turns] = await Promise.all([
+        const [read, turns, goal] = await Promise.all([
           state.api.request('thread/read', { threadId, includeTurns: false }),
           state.api.request('thread/turns/list', {
             threadId, limit: 30, sortDirection: 'desc', itemsView: 'full',
           }),
+          state.api.request('thread/goal/get', { threadId }).catch(() => ({ goal: null })),
         ]);
         if (state.activeThread?.id !== threadId) return;
         state.activeThread = read.thread;
         void watchThread(read.thread).catch(() => {});
         elements.threadTitle.textContent = threadTitle(read.thread);
         elements.threadMeta.textContent = read.thread.cwd || '';
+        renderGoal(goal.goal);
         const fingerprint = turnsFingerprint(turns.data || []);
         if (fingerprint !== state.turnsFingerprint) {
           const nearBottom = elements.messages.scrollHeight
@@ -335,11 +466,36 @@ async function sendPrompt(text) {
   } catch (error) {
     state.activeTurnId = null;
     setBusy(false);
-    toast(error.message);
+    if (!elements.prompt.value) {
+      elements.prompt.value = text;
+      elements.prompt.style.height = `${Math.min(elements.prompt.scrollHeight, 180)}px`;
+    }
+    if (isWriterConflict(error)) {
+      setWriterBlocked(true);
+      toast('另一 App Server 正在持有此会话。输入内容已保留。');
+    } else {
+      toast(error.message);
+    }
   }
 }
 
 function handleNotification({ method, params }) {
+  if (method === 'proxy/desktop-status') {
+    renderDesktopStatus(params?.connected);
+    return;
+  }
+  if (
+    (method === 'thread/goal/updated' || method === 'thread/goal/cleared')
+    && params?.threadId === state.activeThread?.id
+  ) {
+    renderGoal(method === 'thread/goal/updated' ? params.goal : null);
+    return;
+  }
+  if (method === 'account/rateLimits/updated') {
+    state.rateLimits = mergeRateLimits(state.rateLimits, params?.rateLimits);
+    renderWeeklyQuota(state.rateLimits);
+    return;
+  }
   if (method === 'fs/changed' && params?.watchId === state.watchId) {
     if (!state.fileRefreshTimer) {
       state.fileRefreshTimer = setTimeout(() => {
@@ -349,7 +505,13 @@ function handleNotification({ method, params }) {
     }
     return;
   }
-  if (method === 'turn/completed' && params.turn?.id === state.activeTurnId) {
+  if (
+    method === 'turn/completed'
+    && (
+      params.turn?.id === state.activeTurnId
+      || (!state.activeTurnId && params?.threadId === state.activeThread?.id)
+    )
+  ) {
     state.activeTurnId = null;
     setBusy(false);
     void loadThreads().catch(() => {});
@@ -490,7 +652,7 @@ function closeSidebar() {
 let reconnectTimer = null;
 
 function reconnect() {
-  if (reconnectTimer) return;
+  if (reconnectTimer || !state.authenticated) return;
   setStatus('正在重连');
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -499,37 +661,87 @@ function reconnect() {
 }
 
 async function connect() {
+  if (!state.authenticated || state.connecting || state.connected) return;
+  state.connecting = true;
   setStatus('连接中');
   try {
-    state.api = new CodexApi(config);
+    state.api = new CodexApi();
     state.api.addEventListener('notification', (event) => handleNotification(event.detail));
     state.api.addEventListener('request', (event) => handleServerRequest(event.detail));
+    state.api.addEventListener('unauthorized', () => {
+      state.authenticated = false;
+      showLogin('登录已过期，请重新输入访问密钥');
+    });
     state.api.addEventListener('close', () => {
       state.connected = false;
+      renderDesktopStatus(false);
       state.activeTurnId = null;
+      state.resumedThreadId = null;
       state.watchId = null;
       state.watchedPath = null;
       setBusy(false);
-      reconnect();
+      if (state.authenticated) reconnect();
     });
     await state.api.connect();
     state.connected = true;
+    renderDesktopStatus(state.api.desktopConnected);
+    state.connecting = false;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
     state.activeTurnId = null;
     setBusy(false);
     setStatus('已连接', 'ready');
   } catch (error) {
     state.connected = false;
+    state.connecting = false;
     state.activeTurnId = null;
     setBusy(false);
     toast(error.message);
-    reconnect();
+    if (state.authenticated) reconnect();
     return;
   }
   try {
-    await Promise.all([loadChoices(), loadThreads()]);
-    if (state.activeThread) await watchThread(state.activeThread);
+    const activeThreadId = state.activeThread?.id;
+    await Promise.all([loadChoices(), loadThreads(), loadRateLimits()]);
+    if (activeThreadId) await selectThread(activeThreadId);
   } catch (error) {
     toast(error.message);
+  }
+}
+
+function showLogin(message = '') {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  state.connected = false;
+  state.connecting = false;
+  state.authenticated = false;
+  renderDesktopStatus(false);
+  elements.appShell.hidden = true;
+  elements.loginView.hidden = false;
+  elements.loginError.textContent = message;
+  setBusy(false);
+  elements.accessKey.focus();
+}
+
+function showApp() {
+  elements.loginView.hidden = true;
+  elements.appShell.hidden = false;
+  elements.loginError.textContent = '';
+}
+
+async function bootstrap() {
+  try {
+    const response = await fetch('/api/auth/session', { cache: 'no-store' });
+    const session = await response.json();
+    if (!session.authenticated) {
+      showLogin();
+      return;
+    }
+    state.authenticated = true;
+    showApp();
+    await connect();
+  } catch (error) {
+    showLogin(error.message);
   }
 }
 
@@ -540,10 +752,41 @@ elements.refresh.addEventListener('click', () => void refresh({ manual: true }))
 elements.openSidebar.addEventListener('click', openSidebar);
 elements.closeSidebar.addEventListener('click', closeSidebar);
 elements.overlay.addEventListener('click', closeSidebar);
+elements.retryWriter.addEventListener('click', () => {
+  if (state.activeThread?.id) void selectThread(state.activeThread.id);
+});
+elements.logout.addEventListener('click', async () => {
+  state.authenticated = false;
+  state.api?.disconnect();
+  await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+  showLogin();
+});
+elements.loginForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  elements.loginError.textContent = '';
+  const accessKey = elements.accessKey.value;
+  try {
+    const response = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessKey }),
+    });
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(response.status === 429 ? '尝试次数过多，请稍后再试' : result.error || '登录失败');
+    }
+    elements.accessKey.value = '';
+    state.authenticated = true;
+    showApp();
+    await connect();
+  } catch (error) {
+    elements.loginError.textContent = error.message;
+  }
+});
 elements.composer.addEventListener('submit', (event) => {
   event.preventDefault();
   const text = elements.prompt.value.trim();
-  if (!text || !state.connected || state.busy) return;
+  if (!text || !state.connected || state.busy || state.writerBlocked) return;
   elements.prompt.value = '';
   elements.prompt.style.height = '';
   void sendPrompt(text);
@@ -571,4 +814,4 @@ setInterval(() => {
   if (document.visibilityState === 'visible') void refresh();
 }, REFRESH_INTERVAL_MS);
 
-void connect();
+void bootstrap();

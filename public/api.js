@@ -1,10 +1,10 @@
 export class CodexApi extends EventTarget {
-  constructor({ token }) {
+  constructor() {
     super();
-    this.token = token;
     this.requestId = 0;
     this.pending = new Map();
     this.socket = null;
+    this.desktopConnected = false;
   }
 
   async connect() {
@@ -12,7 +12,7 @@ export class CodexApi extends EventTarget {
     const clientId = sessionStorage.getItem(clientKey) || crypto.randomUUID();
     sessionStorage.setItem(clientKey, clientId);
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${location.host}/api?token=${encodeURIComponent(this.token)}&client=${encodeURIComponent(clientId)}`;
+    const url = `${protocol}//${location.host}/api?client=${encodeURIComponent(clientId)}`;
 
     await new Promise((resolve, reject) => {
       const socket = new WebSocket(url);
@@ -23,6 +23,7 @@ export class CodexApi extends EventTarget {
         const message = JSON.parse(event.data);
         if (message.method === 'proxy/ready') {
           try {
+            this.desktopConnected = Boolean(message.params?.desktopConnected);
             await this.initialize();
             settled = true;
             resolve();
@@ -47,6 +48,11 @@ export class CodexApi extends EventTarget {
           location.replace('/connection-replaced');
           return;
         }
+        if (event.code === 4001) {
+          this.dispatchEvent(new CustomEvent('unauthorized'));
+          if (!settled) reject(new Error('登录已过期'));
+          return;
+        }
         this.dispatchEvent(new CustomEvent('close', { detail: event }));
         if (!settled) reject(new Error(`Connection closed (${event.code})`));
       });
@@ -54,6 +60,10 @@ export class CodexApi extends EventTarget {
         if (!settled) reject(new Error('WebSocket connection failed'));
       });
     });
+  }
+
+  disconnect() {
+    this.socket?.close(1000, 'logout');
   }
 
   async initialize() {

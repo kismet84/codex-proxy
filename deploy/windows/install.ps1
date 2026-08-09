@@ -1,5 +1,6 @@
 param(
     [int]$Port = 5690,
+    [int]$DesktopPort = 0,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'CodexProxy'),
     [string]$TunnelToken = '',
     [switch]$SkipStartup,
@@ -13,6 +14,15 @@ $taskName = 'Codex Proxy'
 $firewallName = 'Codex Proxy LAN'
 $packageRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $appSource = Join-Path $packageRoot 'app'
+$defaultInstallDir = Join-Path $env:LOCALAPPDATA 'CodexProxy'
+$desktopEnvName = 'CODEX_APP_SERVER_WS_URL'
+$DesktopPort = if ($DesktopPort) { $DesktopPort } else { $Port + 1 }
+if ($DesktopPort -lt 1 -or $DesktopPort -gt 65535 -or $DesktopPort -eq $Port) {
+    throw 'DesktopPort must be a valid port different from Port.'
+}
+$desktopWsUrl = "ws://127.0.0.1:$DesktopPort/api"
+$managesRegisteredTask = -not $SkipStartup -or
+    [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -eq [IO.Path]::GetFullPath($defaultInstallDir).TrimEnd('\')
 
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -20,10 +30,46 @@ function Test-Administrator {
     $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Set-UserEnvironmentVariable {
+    param([string]$Name, $Value)
+
+    if (-not ('CodexProxy.NativeMethods' -as [type])) {
+        Add-Type -TypeDefinition @'
+namespace CodexProxy {
+    using System;
+    using System.Runtime.InteropServices;
+    public static class NativeMethods {
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd, uint message, UIntPtr wParam, string lParam,
+            uint flags, uint timeout, out UIntPtr result);
+    }
+}
+'@
+    }
+    $previousValue = [Environment]::GetEnvironmentVariable($Name, 'User')
+    $broadcastResult = [UIntPtr]::Zero
+    try {
+        [Environment]::SetEnvironmentVariable($Name, $Value, 'User')
+        $broadcastStatus = [CodexProxy.NativeMethods]::SendMessageTimeout(
+            [IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 0x2, 5000,
+            [ref]$broadcastResult
+        )
+        if ($broadcastStatus -eq [IntPtr]::Zero) {
+            throw 'Windows did not accept the environment change broadcast.'
+        }
+    } catch {
+        [Environment]::SetEnvironmentVariable($Name, $previousValue, 'User')
+        throw
+    }
+}
+
 function Stop-CodexProxy {
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    if ($task) {
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($managesRegisteredTask) {
+        $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($task) {
+            Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        }
     }
 
     Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
@@ -53,6 +99,13 @@ if ($Uninstall) {
 
     $marker = Join-Path $InstallDir 'install.json'
     if (Test-Path $marker) {
+        $installedConfig = Get-Content -Raw $marker | ConvertFrom-Json
+        $currentDesktopUrl = [Environment]::GetEnvironmentVariable($desktopEnvName, 'User')
+        if ($installedConfig.PSObject.Properties.Name -contains 'previousCodexAppServerWsUrl' -and
+            $currentDesktopUrl -eq "ws://127.0.0.1:$($installedConfig.desktopPort)/api") {
+            Set-UserEnvironmentVariable `
+                $desktopEnvName $installedConfig.previousCodexAppServerWsUrl
+        }
         Remove-Item -LiteralPath $InstallDir -Recurse -Force
         Write-Host 'Codex Proxy uninstalled. Cloudflared was kept because it may serve other tunnels.'
     } else {
@@ -85,18 +138,44 @@ Copy-Item -Path (Join-Path $appSource '*') -Destination $InstallDir -Recurse -Fo
 
 $configPath = Join-Path $InstallDir 'install.json'
 $appToken = $null
+$previousDesktopUrl = $null
+$desktopUrlCaptured = $false
+$currentDesktopUrl = [Environment]::GetEnvironmentVariable($desktopEnvName, 'User')
 if (Test-Path $configPath) {
-    $appToken = (Get-Content -Raw $configPath | ConvertFrom-Json).token
+    $existingConfig = Get-Content -Raw $configPath | ConvertFrom-Json
+    if ($existingConfig.authVersion -eq 1) {
+        $appToken = $existingConfig.token
+    }
+    $existingDesktopUrl = if ($existingConfig.desktopPort) {
+        "ws://127.0.0.1:$($existingConfig.desktopPort)/api"
+    } else { $null }
+    if ($existingConfig.PSObject.Properties.Name -contains 'previousCodexAppServerWsUrl' -and
+        ($SkipStartup -or $currentDesktopUrl -eq $existingDesktopUrl)) {
+        $previousDesktopUrl = $existingConfig.previousCodexAppServerWsUrl
+        $desktopUrlCaptured = $true
+    }
 }
 if (-not $appToken) {
     $randomBytes = New-Object byte[] 24
     [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($randomBytes)
     $appToken = -join ($randomBytes | ForEach-Object { $_.ToString('x2') })
 }
-@{
+$newConfig = @{
     port = $Port
+    desktopPort = $DesktopPort
     token = $appToken
-} | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
+    authVersion = 1
+}
+if ($desktopUrlCaptured) {
+    $newConfig.previousCodexAppServerWsUrl = $previousDesktopUrl
+}
+if (-not $SkipStartup) {
+    if (-not $desktopUrlCaptured) {
+        $previousDesktopUrl = $currentDesktopUrl
+    }
+    $newConfig.previousCodexAppServerWsUrl = $previousDesktopUrl
+}
+$newConfig | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
 
 if (-not $SkipFirewall) {
     Remove-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue
@@ -156,6 +235,10 @@ if (-not $SkipTunnel) {
     }
 }
 
+if (-not $SkipStartup) {
+    Set-UserEnvironmentVariable $desktopEnvName $desktopWsUrl
+}
+
 $lanIp = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
     Select-Object -First 1 -ExpandProperty IPAddress
@@ -163,3 +246,8 @@ Write-Host ''
 Write-Host 'Codex Proxy installed successfully.'
 Write-Host "Local: http://127.0.0.1:$Port/"
 if ($lanIp) { Write-Host "LAN: http://$($lanIp):$Port/" }
+if (-not $SkipStartup) {
+    Write-Host "Desktop relay: $desktopWsUrl"
+    Write-Host 'Fully exit and reopen Codex Desktop to use the shared App Server.'
+}
+Write-Host "Access key: $appToken"
